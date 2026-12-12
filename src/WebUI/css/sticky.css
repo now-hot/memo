@@ -130,6 +130,7 @@
   --st-strip: #859483;
   --st-foot: #232D24;
   --st-line: rgba(154, 178, 151, 0.16);
+  --st-hover: rgba(240, 242, 240, 0.08);
   --st-active: rgba(133, 148, 131, 0.26);
   --st-dot: #95AC92;
   --st-accent: #AEC4AB;
@@ -142,6 +143,7 @@
   --st-strip: #87A8BE;
   --st-foot: #222C34;
   --st-line: rgba(135, 168, 190, 0.16);
+  --st-hover: rgba(240, 242, 240, 0.08);
   --st-active: rgba(135, 168, 190, 0.24);
   --st-dot: #87A8BE;
   --st-accent: #A0C0D6;
@@ -154,6 +156,7 @@
   --st-strip: #B19AC2;
   --st-foot: #2B2532;
   --st-line: rgba(177, 154, 194, 0.16);
+  --st-hover: rgba(240, 242, 240, 0.08);
   --st-active: rgba(177, 154, 194, 0.24);
   --st-dot: #B19AC2;
   --st-accent: #C7B2D6;
@@ -166,6 +169,7 @@
   --st-strip: #D6765B;
   --st-foot: #332420;
   --st-line: rgba(214, 118, 91, 0.16);
+  --st-hover: rgba(240, 242, 240, 0.08);
   --st-active: rgba(214, 118, 91, 0.24);
   --st-dot: #D6765B;
   --st-accent: #E59279;
@@ -304,7 +308,13 @@ html, body {
 .st-editor > h1:first-child,
 .st-editor > h2:first-child,
 .st-editor > h3:first-child { margin-top: 0; }
-.st-editor img { max-width: 100% !important; border-radius: 7px; }
+.st-editor img { max-width: 100%; border-radius: 7px; }
+.st-editor .mono,
+.st-editor code,
+.st-editor tr:first-child td,
+.st-editor th { background: var(--st-bar); border-color: var(--st-line); }
+.st-editor a,
+.st-editor span.math-res { color: var(--st-accent); }
 .st-editor blockquote { border-left-color: var(--st-dot); }
 .st-editor ul.checklist > li[data-checked="true"]::before {
   background-color: var(--st-dot);
@@ -623,8 +633,11 @@ html, body {
   position: absolute;
   z-index: 30;
 }
-.st-resize-l { left: 0; top: 38px; bottom: 10px; width: 5px; cursor: ew-resize; }
-.st-resize-r { right: 0; top: 38px; bottom: 10px; width: 5px; cursor: ew-resize; }
+.st-resize-t { left: 10px; right: 10px; top: 0; height: 4px; cursor: ns-resize; }
+.st-resize-tl { left: 0; top: 0; width: 10px; height: 10px; cursor: nwse-resize; }
+.st-resize-tr { right: 0; top: 0; width: 10px; height: 10px; cursor: nesw-resize; }
+.st-resize-l { left: 0; top: 10px; bottom: 10px; width: 5px; cursor: ew-resize; }
+.st-resize-r { right: 0; top: 10px; bottom: 10px; width: 5px; cursor: ew-resize; }
 .st-resize-b { left: 10px; right: 14px; bottom: 0; height: 5px; cursor: ns-resize; }
 .st-resize-bl { left: 0; bottom: 0; width: 10px; height: 10px; cursor: nesw-resize; }
 .st-resize-br {

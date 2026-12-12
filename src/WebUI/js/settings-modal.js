@@ -16,19 +16,20 @@ const SettingsModal = (function () {
         title: '更改备忘录密码',
         body,
         buttons: [{ label: '取消', value: null }, { label: '更改密码', primary: true, value: () => ({ oldPw: oldInp.value, new1: new1.value, new2: new2.value, hint: hintInp.value.trim() }) }],
-        validate: v => {
+        validate: async v => {
           if (!v.oldPw || !v.new1) return '请填写完整密码';
           if (v.new1 !== v.new2) return '两次输入的新密码不一致';
-          return null;
+          try {
+            await Store.changePassword(v.oldPw, v.new1, v.hint);
+            return null;
+          } catch (e) {
+            oldInp.focus();
+            oldInp.select();
+            return '当前密码验证失败，请重试';
+          }
         },
       });
-      if (!res) return;
-      try {
-        await Store.changePassword(res.oldPw, res.new1, res.hint);
-        UI.toast('密码已成功更新');
-      } catch (e) {
-        UI.toast('当前密码验证失败');
-      }
+      if (res) UI.toast('密码已成功更新');
     }
 
     async function open() {
@@ -94,6 +95,19 @@ const SettingsModal = (function () {
       accentChoices.appendChild(accentGrid);
       const sortSel = mkSel([['edited', '编辑日期'], ['created', '创建日期'], ['title', '标题']], s.sortBy);
       const startSel = mkSel([['h1', '标题'], ['h2', '小标题'], ['h3', '副标题'], ['div', '正文']], s.newNoteStart);
+      const fontSizeSel = mkSel([
+        ['13.5', '偏小 (13.5px)'],
+        ['14.5', '紧凑 (14.5px)'],
+        ['15.5', '标准 (15.5px)'],
+        ['17', '舒适 (17px)'],
+        ['18.5', '大字 (18.5px)'],
+        ['20', '超大 (20px)'],
+      ], String(s.editorFontSize || 15.5));
+      const widthSel = mkSel([
+        ['standard', '标准页宽 (780px)'],
+        ['wide', '宽屏页宽 (1040px)'],
+        ['full', '全宽铺满'],
+      ], s.editorWidth || 'standard');
       const groupSel = h('input', { type: 'checkbox', role: 'switch', class: 'settings-switch', checked: !!s.groupByDate });
       const checkSortSel = h('input', { type: 'checkbox', role: 'switch', class: 'settings-switch', checked: !!s.autoSortChecklist });
       const paperSel = mkSel(ctx.paperOptions.map(p => [p.id, p.label]), s.defaultPaper || 'none');
@@ -254,6 +268,7 @@ const SettingsModal = (function () {
       const categories = [
         ['appearance', '外观', 'appearance', [themeChoices, styleChoices, accentChoices, group('笔记列表', row('排序方式', sortSel), row('按日期分组', groupSel))]],
         ['editor', '编辑', 'compose', [
+          group('文档尺寸与排版', row('正文字号', fontSizeSel), row('页面宽度', widthSel)),
           group('新建笔记', row('起始段落样式', startSel), row('信纸背景', paperSel)),
           group('编辑工具', row('已勾选项目移到底部', checkSortSel), row('数学计算结果', mathSel)),
         ]],
@@ -306,7 +321,7 @@ const SettingsModal = (function () {
       };
 
       for (const ctrl of [sortSel, groupSel]) ctrl.addEventListener('change', () => applySettings(true));
-      for (const ctrl of [startSel, checkSortSel, paperSel, mathSel, traySel, hkSel, lockTimeSel]) {
+      for (const ctrl of [fontSizeSel, widthSel, startSel, checkSortSel, paperSel, mathSel, traySel, hkSel, lockTimeSel]) {
         ctrl.addEventListener('change', () => applySettings(false, ctrl === hkSel));
       }
       desktopSwitch.addEventListener('change', () => {
@@ -331,6 +346,8 @@ const SettingsModal = (function () {
         const checkedAccent = $('input:checked', accentChoices);
         if (checkedAccent) s.accentColor = checkedAccent.value;
         s.sortBy = sortSel.value;
+        s.editorFontSize = Number(fontSizeSel.value) || 15.5;
+        s.editorWidth = widthSel.value || 'standard';
         s.newNoteStart = startSel.value;
         s.groupByDate = groupSel.checked;
         s.autoSortChecklist = checkSortSel.checked;
@@ -343,6 +360,7 @@ const SettingsModal = (function () {
         await ctx.syncTraySettings(announceHotkey);
         refreshHotkeyStatus();
         ctx.applyTheme();
+        if (ctx.applyEditorLayout) ctx.applyEditorLayout();
         ctx.pushDesktopNote(null, false);
         if (refreshList) ctx.renderAll(false);
       }

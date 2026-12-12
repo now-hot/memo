@@ -505,3 +505,45 @@ test('Store CRUD, smart folders, single-note lock, protected folder vault, and b
   await Store.init();
   assert.ok(Store.data.folders.some(x => x.id === f.id));
 });
+
+test('Audit P0 regressions: MathEval max/min/vars, sanitizeHtml fidelity, tag extraction, and locked note todo scrubbing', async () => {
+  const ctx = createMockDom();
+  const { MathEval, sanitizeHtml, extractTags, Store } = ctx;
+
+  // MathEval P0 fixes: max(), min(1,200), x1 variable, Chinese multiply, full-width operators
+  assert.equal(MathEval.evaluate('max(3, 5)', {}).value, 5);
+  assert.equal(MathEval.evaluate('min(1,200)', {}).value, 1);
+  assert.equal(MathEval.evaluate('min(1,2)', {}).value, 1);
+  assert.equal(MathEval.evaluate('x1 + 2', { x1: 10 }).value, 12);
+  assert.equal(MathEval.evaluate('月费 × 数量', { 月费: 28, 数量: 12 }).value, 336);
+  assert.equal(MathEval.evaluate('1,200 + 3,400', {}).value, 4600);
+  assert.equal(MathEval.lineResult('年费 = 28 * 12 =', []), '336');
+
+  // sanitizeHtml preserves Memo rich semantics while still stripping dangerous markup
+  const pasted = '<h1>标题</h1><div class="mono">const a = 1;</div><ul class="checklist"><li data-checked="true">Done</li></ul><mark class="hl-mint">Note</mark><a class="note-link" href="#note:n1" data-note-id="n1">Link</a><script>alert(1)</script>';
+  const clean = sanitizeHtml(pasted);
+  assert.ok(clean.includes('<h1>标题</h1>'));
+  assert.ok(clean.includes('class="mono"'));
+  assert.ok(clean.includes('class="checklist"'));
+  assert.ok(clean.includes('data-checked="true"'));
+  assert.ok(clean.includes('class="hl-mint"'));
+  assert.ok(clean.includes('href="#note:n1"'));
+  assert.ok(!clean.includes('<script>'));
+
+  // extractTags supports Chinese delimiters and ignores hex colors that mix digits and letters;
+  // pure numbers and hex-letter words (#123, #2024, #cafe, #add) stay as real tags
+  const tags = extractTags('计划 #工作、#生活 颜色 #FF5733 #fff #1a2b3c 编号 #123');
+  assert.deepEqual(tags, ['工作', '生活', '123']);
+  assert.deepEqual(extractTags('#2024 #cafe #add #ff00ff80'), ['2024', 'cafe', 'add']);
+  assert.deepEqual(extractTags('#B2B #B2C #b2b #f00 #0f0'), ['b2b', 'b2c']);
+
+  // Locked note zeroes todoTotal and todoDone on disk
+  await Store.init();
+  await Store.setupPassword('pw1234', 'hint');
+  const note = Store.createNote('notes', '<h1>Secret</h1><ul class="checklist"><li data-checked="false">Task 1</li><li data-checked="true">Task 2</li></ul>');
+  assert.equal(note.todoTotal, 2);
+  assert.equal(note.todoDone, 1);
+  await Store.lockNote(note);
+  assert.equal(note.todoTotal, 0);
+  assert.equal(note.todoDone, 0);
+});

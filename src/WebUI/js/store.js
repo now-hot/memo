@@ -315,6 +315,11 @@ const Store = (function () {
     desktopStickyPinned: false,
     desktopPendingColor: 'auto',
     themeSyncVersion: 2,
+    editorFontSize: 15.5,
+    editorWidth: 'standard',
+    listCollapsed: false,
+    lastNav: null,
+    lastNoteId: null,
   };
 
   function rebuildIndexes() {
@@ -364,12 +369,34 @@ const Store = (function () {
   }
 
   // Single-pass DOM parsing: reuses the parsed <template> for both metadata and text extraction.
+  function domToTagText(root) {
+    let out = '';
+    const walk = (node) => {
+      for (let c = node.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType === 3) { out += c.nodeValue; continue; }
+        if (c.nodeType !== 1) continue;
+        if (c.classList && (c.classList.contains('mono') || c.classList.contains('att-card') || c.classList.contains('link-card') || c.classList.contains('sec-fold-gutter') || c.classList.contains('math-res'))) {
+          out += '\n';
+          continue;
+        }
+        if (c.tagName === 'CODE' || c.tagName === 'PRE') { out += ' '; continue; }
+        if (c.tagName === 'BR') { out += '\n'; continue; }
+        const isBlock = /^(DIV|P|H[1-6]|LI|TR|BLOCKQUOTE|HR)$/.test(c.tagName);
+        if (isBlock && out && !out.endsWith('\n')) out += '\n';
+        walk(c);
+        if (isBlock && !out.endsWith('\n')) out += '\n';
+      }
+    };
+    walk(root);
+    return out;
+  }
+
   function analyzeHtml(html) {
     const t = document.createElement('template');
     t.innerHTML = html || '';
     const text = domToText(t.content);
     const tp = titleAndPreview(text);
-    const tags = extractTags(text);
+    const tags = extractTags(domToTagText(t.content));
     const checkItems = $$('ul.checklist > li', t.content);
     const hasChecklist = checkItems.length > 0;
     const todoTotal = checkItems.length;
@@ -377,6 +404,7 @@ const Store = (function () {
     const hasUnchecked = todoDone < todoTotal;
 
     const attachments = [];
+    const noteLinksSet = new Set();
     $$('img', t.content).forEach(im => {
       const src = im.getAttribute('src') || '';
       const rawFn = im.getAttribute('data-file') || (src.startsWith('https://media.memo/') ? src.slice('https://media.memo/'.length) : '');
@@ -409,6 +437,9 @@ const Store = (function () {
       const href = a.getAttribute('href') || '';
       if (/^https?:\/\//i.test(href)) {
         attachments.push({ kind: 'link', url: href, name: a.textContent.trim() || href, desc: '', host: '' });
+      } else if (a.classList.contains('note-link') || /^#note:/.test(href)) {
+        const nid = a.getAttribute('data-note-id') || href.replace(/^#note:/, '');
+        if (nid) noteLinksSet.add(nid);
       }
     });
 
@@ -420,6 +451,7 @@ const Store = (function () {
       preview: tp.preview || '无附加文本',
       plain: text,
       tags,
+      noteLinks: Array.from(noteLinksSet),
       attachments,
       hasChecklist,
       hasUnchecked,
@@ -555,9 +587,32 @@ const Store = (function () {
     return disk;
   }
 
+  let saveStatus = 'saved';
+  let lastSaveError = null;
+  function notifySaveStatus(st, err) {
+    saveStatus = st;
+    lastSaveError = err || null;
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      try { window.dispatchEvent(new CustomEvent('memo:save-status', { detail: { status: st, error: err || null } })); } catch (e) { }
+    }
+  }
+
   function persistNow(requireSuccess = false) {
-    const saving = saveQueue.then(writeSnapshot);
-    saveQueue = saving.catch(e => console.error('Save failed:', e));
+    notifySaveStatus('saving', null);
+    const saving = saveQueue.then(writeSnapshot).then(res => {
+      notifySaveStatus('saved', null);
+      return res;
+    });
+    saveQueue = saving.catch(e => {
+      console.error('Save failed:', e);
+      notifySaveStatus('error', e);
+      if (!requireSuccess && typeof UI !== 'undefined' && UI.toast) {
+        UI.toast('保存失败，请检查磁盘空间或文件占用', {
+          type: 'error',
+          action: { label: '重试', onClick: () => persistNow(false) },
+        });
+      }
+    });
     return requireSuccess ? saving : saveQueue;
   }
 
@@ -848,8 +903,11 @@ const Store = (function () {
     note.plain = note.title;
     note.hasChecklist = false;
     note.hasUnchecked = false;
+    note.todoTotal = 0;
+    note.todoDone = 0;
     note.hasAttachment = false;
     note.tags = [];
+    note.noteLinks = [];
     note.attachments = [];
     note.history = [];
     note.thumb = null;
@@ -917,11 +975,14 @@ const Store = (function () {
       note.preview = '已锁定';
       note.plain = meta.title;
       note.tags = [];
+      note.noteLinks = [];
       note.attachments = [];
       note.history = [];
       note.thumb = null;
       note.hasChecklist = false;
       note.hasUnchecked = false;
+      note.todoTotal = 0;
+      note.todoDone = 0;
       note.hasAttachment = false;
       sessionHtml.set(note.id, html);
       mediaSyncDirty = true;
@@ -1312,20 +1373,23 @@ const Store = (function () {
     const t = document.createElement('template');
     t.innerHTML = html;
     const escRe = oldTag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re = new RegExp('(^|[\\s(（,，。;；:：])#' + escRe + '(?![\\p{L}\\p{N}_\\-\\/])', 'giu');
+    const re = new RegExp('(^|[\\s(（,，、。;；:：【「《])#' + escRe + '(?![\\p{L}\\p{N}_\\-\\/])', 'giu');
     (function walk(node) {
       for (let c = node.firstChild; c; c = c.nextSibling) {
         if (c.nodeType === 3) {
           c.nodeValue = c.nodeValue.replace(re, (m, p1) => newTagOrEmpty ? (p1 + '#' + newTagOrEmpty) : p1);
-        } else if (c.nodeType === 1) walk(c);
+        } else if (c.nodeType === 1) {
+          if (c.classList && (c.classList.contains('mono') || c.classList.contains('att-card') || c.classList.contains('link-card'))) continue;
+          walk(c);
+        }
       }
     })(t.content);
     return t.innerHTML;
   }
 
   function renameTagEverywhere(oldTag, newTag) {
-    const clean = newTag.replace(/^#+/, '').trim();
-    if (!clean) return 0;
+    const clean = String(newTag || '').replace(/^#+/, '').trim();
+    if (!clean || !/^[\p{L}\p{N}_\-\/]+$/u.test(clean)) return 0;
     let count = 0;
     for (const n of data.notes) {
       if (n.deletedAt || n.locked) continue;
@@ -1337,6 +1401,11 @@ const Store = (function () {
     }
     if (count) saveDebounced();
     return count;
+  }
+
+  function backlinksFor(noteId) {
+    if (!noteId || !data || !data.notes) return [];
+    return data.notes.filter(n => !n.deletedAt && !n.locked && n.id !== noteId && Array.isArray(n.noteLinks) && n.noteLinks.includes(noteId));
   }
 
   function removeTagEverywhere(oldTag) {
@@ -1363,6 +1432,8 @@ const Store = (function () {
     setDataPath(p) { if (p) dataPath = p; },
     save: saveDebounced,
     flush: persistNow,
+    getSaveStatus() { return { status: saveStatus, error: lastSaveError }; },
+    backlinksFor,
     flushForUpdate,
     analyzeHtml,
     buildNoteFromHtml,

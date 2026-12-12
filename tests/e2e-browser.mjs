@@ -113,7 +113,23 @@ try {
     await page.fill('#find-input', '120');
     await page.waitForTimeout(60);
     assert.equal(await page.locator('#find-count').textContent(), '0 项');
+    // A zero-width Unicode match must advance past a surrogate pair.
+    await page.locator('#editor').evaluate(ed => { ed.innerHTML = '<div>\u{20000}x</div>'; });
+    await page.click('#find-opt-regex');
+    await page.fill('#find-input', '(?=.)|x$');
+    assert.equal(await page.locator('#find-count').textContent(), '0 项');
+    await page.fill('#find-input', 'x|(?=.)');
+    assert.equal(await page.locator('#find-count').textContent(), '1 / 1');
     await page.click('#find-done');
+
+    // Enter on an empty parent must not discard its child checklist.
+    await page.locator('#editor').evaluate(ed => {
+      ed.innerHTML = '<ul class="checklist"><li><br><ul class="checklist"><li>子任务</li></ul></li></ul>';
+      ed.focus();
+      window.getSelection().collapse(ed.querySelector('li'), 0);
+    });
+    await page.keyboard.press('Enter');
+    assert.equal(await page.locator('#editor li li').textContent(), '子任务');
 
     // Middle list item split preserves order (RichCore.splitOutList regression check)
     await page.evaluate(() => {
@@ -179,6 +195,9 @@ try {
     const context = await browser.newContext({ viewport: { width: 380, height: 420 } });
     const page = await context.newPage();
     page.on('pageerror', e => pageErrors.push('sticky: ' + e.message));
+    page.on('requestfailed', req => {
+      if (req.resourceType() === 'script') console.error('[sticky]', req.url(), req.failure());
+    });
     await page.addInitScript(() => {
       const listeners = [];
       window.__sent = [];
@@ -191,6 +210,7 @@ try {
       };
     });
     await page.goto(`${baseUrl}/sticky.html`);
+    assert.deepEqual(pageErrors, [], 'sticky scripts should initialize without errors');
     await page.evaluate(() => {
       window.__emitHost({
         type: 'state',
@@ -248,10 +268,25 @@ try {
     const selected = await page.evaluate(() => window.__sent.filter(m => m.type === 'selectNote'));
     assert.ok(selected.length >= 1 && selected[selected.length - 1].noteId === 'n2');
 
-    // Verify imageSaved host callback inserts saved media cleanly, and lightbox copy/save route through host hooks
-    await page.evaluate(() => {
-      window.__emitHost({ type: 'imageSaved', reqId: 'r1', url: 'https://media.memo/demo.png', fileName: 'demo.png' });
+    // Drop an image away from selected text and acknowledge the actual host request.
+    const dropImage = () => page.locator('#st-editor').evaluate(ed => {
+      ed.focus();
+      window.getSelection().selectAllChildren(ed.querySelector('h1'));
+      const box = ed.querySelector('li').getBoundingClientRect();
+      const dataTransfer = new DataTransfer();
+      dataTransfer.items.add(new File(['png'], 'demo.png', { type: 'image/png' }));
+      ed.dispatchEvent(new DragEvent('drop', {
+        bubbles: true, cancelable: true, dataTransfer,
+        clientX: box.left + 40, clientY: box.top + box.height / 2,
+      }));
     });
+    await dropImage();
+    await page.waitForFunction(() => window.__sent.some(m => m.type === 'pasteImage'));
+    await page.evaluate(() => {
+      const request = window.__sent.find(m => m.type === 'pasteImage');
+      window.__emitHost({ type: 'imageSaved', reqId: request.reqId, url: 'https://media.memo/demo.png', fileName: 'demo.png' });
+    });
+    assert.equal(await page.locator('#st-editor h1').textContent(), '测试便签X');
     const insertedImg = await page.locator('#st-editor img[data-file="demo.png"]').count();
     assert.equal(insertedImg, 1);
     await page.locator('#st-editor img[data-file="demo.png"]').dblclick();
@@ -279,6 +314,15 @@ try {
     assert.match((await page.locator('#toast').textContent()) || '', /已复制图片到剪贴板/);
     await page.keyboard.press('Escape');
     assert.equal(await page.locator('.mv-lightbox').count(), 0);
+
+    await dropImage();
+    await page.waitForFunction(() => window.__sent.filter(m => m.type === 'pasteImage').length === 2);
+    await page.evaluate(() => {
+      const request = window.__sent.filter(m => m.type === 'pasteImage').pop();
+      window.__emitHost({ type: 'state', note: { id: 'n2', title: '第二条便签', html: '<h1>第二条便签</h1>', editable: true } });
+      window.__emitHost({ type: 'imageSaved', reqId: request.reqId, url: 'https://media.memo/late.png', fileName: 'late.png' });
+    });
+    assert.equal(await page.locator('#st-editor img').count(), 0, 'late image must not appear in another note');
 
     await context.close();
   }
@@ -402,6 +446,22 @@ try {
     await page.waitForTimeout(50);
     const floatHidden = await page.locator('.img-float-bar').evaluate(el => el.hidden);
     assert.equal(floatHidden, true);
+
+    // Complete save 2 before save 1 and check both replies plus the close handshake.
+    const receipts = await page.evaluate(async () => {
+      const flush = Store.flushForUpdate;
+      let release;
+      Store.flushForUpdate = () => new Promise(resolve => { release = resolve; });
+      const first = window.onHostEvent('quickNote', { content: 'first', sequence: 1 });
+      Store.flushForUpdate = flush;
+      await window.onHostEvent('quickNote', { content: 'second', sequence: 2 });
+      release();
+      await first;
+      await window.onHostEvent('beforeClose');
+      return window.__hostCalls.filter(c => ['finishQuickNote', 'finishCloseSave'].includes(c.cmd))
+        .map(c => [c.cmd, c.payload.sequence, c.payload.saved ?? c.payload.ok]);
+    });
+    assert.deepEqual(receipts, [['finishQuickNote', 2, true], ['finishQuickNote', 1, true], ['finishCloseSave', 2, true]]);
 
     await context.close();
   }

@@ -97,10 +97,46 @@ const MediaViewer = (function () {
     if (img.dataset.mvBound) return;
     img.dataset.mvBound = '1';
     img.addEventListener('load', () => img.classList.remove('img-broken'));
-    img.addEventListener('error', () => img.classList.add('img-broken'));
+    img.addEventListener('error', () => {
+      img.classList.add('img-broken');
+      if (!img.getAttribute('alt')) img.setAttribute('alt', '图片加载失败');
+    });
     if (img.complete && img.naturalWidth === 0 && img.getAttribute('src')) {
       img.classList.add('img-broken');
+      if (!img.getAttribute('alt')) img.setAttribute('alt', '图片加载失败');
     }
+  }
+
+  function acquireOverlayIsolation(overlay) {
+    if (typeof UI !== 'undefined') {
+      if (UI.closeMenus) UI.closeMenus(0);
+      if (UI.hideTooltip) UI.hideTooltip();
+    }
+    const inerted = [];
+    const appEl = $('#app');
+    if (appEl && !appEl.inert) { appEl.inert = true; inerted.push(appEl); }
+    $$('#modal-layer .modal-back:not(.closing)').forEach(mb => {
+      if (!mb.inert) { mb.inert = true; inerted.push(mb); }
+    });
+    const trapTab = (e) => {
+      if (e.key !== 'Tab') return false;
+      const fields = $$('button, input, select, textarea, a[href], iframe, video, audio, [tabindex]', overlay)
+        .filter(el => el.tabIndex >= 0 && !el.disabled && !el.hidden && !el.closest('[hidden]') && el.getClientRects().length);
+      const first = fields[0], last = fields[fields.length - 1];
+      if (!fields.length || !overlay.contains(document.activeElement) ||
+          (e.shiftKey ? document.activeElement === first : document.activeElement === last)) {
+        e.preventDefault();
+        e.stopPropagation();
+        ((e.shiftKey ? last : first) || overlay).focus();
+      }
+      return true;
+    };
+    const release = () => {
+      inerted.forEach(el => { if (el && el.isConnected) el.inert = false; });
+      const toastHost = $('#toast');
+      if (toastHost && toastHost.classList) toastHost.classList.remove('above-mv');
+    };
+    return { trapTab, release };
   }
 
   function extractMediaFileName(target) {
@@ -438,6 +474,7 @@ const MediaViewer = (function () {
 
     overlay.append(topBar, stage, prevBtn, nextBtn, bottomBar);
     document.body.appendChild(overlay);
+    const isolation = acquireOverlayIsolation(overlay);
 
     function resetCopyIcon() {
       clearTimeout(copyResetTimer);
@@ -622,6 +659,7 @@ const MediaViewer = (function () {
       if (justDragged) setTimeout(() => { justDragged = false; }, 0);
     };
     const onKeyDown = (e) => {
+      if (isolation.trapTab(e)) return;
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); teardown(); return; }
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
         const k = e.key.toLowerCase();
@@ -653,6 +691,7 @@ const MediaViewer = (function () {
       document.removeEventListener('keydown', onKeyDown, true);
       imgEl.src = '';
       overlay.remove();
+      isolation.release();
       if (activeOverlay === overlay) {
         activeOverlay = null;
         activeClose = null;
@@ -660,6 +699,7 @@ const MediaViewer = (function () {
       if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === 'function') {
         prevFocus.focus({ preventScroll: true });
       }
+      if (opts.onClose) opts.onClose();
     }
 
     activeOverlay = overlay;
@@ -820,6 +860,7 @@ const MediaViewer = (function () {
     });
 
     const isWideModal = info.category === 'pdf' || info.category === 'video' || info.category === 'csv' || info.category === 'json' || info.category === 'text' || info.category === 'code';
+    const isInfoFallback = !isWideModal && !(info.category === 'audio' && safeUrl);
     const sheet = h('div', { class: 'ql-sheet' + (isWideModal ? ' is-wide' : ' is-compact') });
 
     const subParts = [info.label];
@@ -827,27 +868,27 @@ const MediaViewer = (function () {
     if (item.noteTitle) subParts.push('来自：' + item.noteTitle);
 
     const headActions = h('div', { class: 'ql-actions' });
-    if (item.fileName || url) {
+    if (!isInfoFallback && (item.fileName || url)) {
       headActions.appendChild(h('button', {
-        type: 'button', class: 'pill-btn', text: '另存为…',
+        type: 'button', class: 'tb-btn small', html: icon('download'), 'aria-label': '另存为', 'data-tip': '另存为…',
         onclick: () => saveMediaAs({ fileName: item.fileName, name, url }),
       }));
     }
-    if ((hasBridge() || isNativeHost()) && (item.fileName || url)) {
+    if (!isInfoFallback && (hasBridge() || isNativeHost()) && (item.fileName || url)) {
       headActions.appendChild(h('button', {
-        type: 'button', class: 'pill-btn', text: '系统打开',
+        type: 'button', class: 'tb-btn small', html: icon('external'), 'aria-label': '用系统默认程序打开', 'data-tip': '用系统默认程序打开',
         onclick: () => openMediaFile(item.fileName, name, url),
       }));
     }
     if (isNativeHost() && item.fileName) {
       headActions.appendChild(h('button', {
-        type: 'button', class: 'tb-btn small', html: icon('folder'), 'data-tip': '在文件夹中显示',
+        type: 'button', class: 'tb-btn small', html: icon('folder'), 'aria-label': '在文件夹中显示', 'data-tip': '在文件夹中显示',
         onclick: () => revealMediaFile(item.fileName, name),
       }));
     }
     if (opts.onOpenNote && item.noteId) {
       headActions.appendChild(h('button', {
-        type: 'button', class: 'pill-btn', text: '查看备忘录',
+        type: 'button', class: 'tb-btn small', html: icon('note'), 'aria-label': '查看所在备忘录', 'data-tip': '查看所在备忘录',
         onclick: () => { teardown(); opts.onOpenNote(item.noteId); },
       }));
     }
@@ -1000,8 +1041,10 @@ const MediaViewer = (function () {
     sheet.append(header, body);
     overlay.appendChild(sheet);
     document.body.appendChild(overlay);
+    const isolation = acquireOverlayIsolation(overlay);
 
     const onKeyDown = (e) => {
+      if (isolation.trapTab(e)) return;
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); teardown(); }
     };
     overlay.addEventListener('mousedown', (e) => {
@@ -1019,6 +1062,7 @@ const MediaViewer = (function () {
         } catch (e) { }
       }
       overlay.remove();
+      isolation.release();
       if (activeOverlay === overlay) {
         activeOverlay = null;
         activeClose = null;
@@ -1026,6 +1070,7 @@ const MediaViewer = (function () {
       if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === 'function') {
         prevFocus.focus({ preventScroll: true });
       }
+      if (opts.onClose) opts.onClose();
     }
 
     activeOverlay = overlay;

@@ -299,11 +299,6 @@ namespace MemoV2
                 if (!File.Exists(WinStatePath)) return;
                 Dictionary<string, object> s = NewJson().Deserialize<Dictionary<string, object>>(File.ReadAllText(WinStatePath, Encoding.UTF8));
                 if (s == null) return;
-                int x = Convert.ToInt32(s["x"]);
-                int y = Convert.ToInt32(s["y"]);
-                int w = Convert.ToInt32(s["w"]);
-                int h = Convert.ToInt32(s["h"]);
-                bool max = s.ContainsKey("max") && Convert.ToBoolean(s["max"]);
                 if (s.ContainsKey("desktopMonitor")) desktopLayout.Monitor = Convert.ToString(s["desktopMonitor"]);
                 if (s.ContainsKey("desktopRight")) desktopLayout.Right = Convert.ToBoolean(s["desktopRight"]);
                 if (s.ContainsKey("desktopFraction"))
@@ -315,11 +310,19 @@ namespace MemoV2
                     desktopLayout.YRatio = Math.Max(0, Math.Min(1, Convert.ToDouble(s["desktopYRatio"])));
                 if (s.ContainsKey("desktopWidth")) desktopLayout.Width = Convert.ToInt32(s["desktopWidth"]);
                 if (s.ContainsKey("desktopHeight")) desktopLayout.Height = Convert.ToInt32(s["desktopHeight"]);
+                if (!s.ContainsKey("x") || !s.ContainsKey("y") || !s.ContainsKey("w") || !s.ContainsKey("h")) return;
+                int x = Convert.ToInt32(s["x"]);
+                int y = Convert.ToInt32(s["y"]);
+                int w = Convert.ToInt32(s["w"]);
+                int h = Convert.ToInt32(s["h"]);
+                bool max = s.ContainsKey("max") && Convert.ToBoolean(s["max"]);
                 Rectangle rect = new Rectangle(x, y, w, h);
+                Rectangle titleGrab = new Rectangle(x + Math.Min(80, Math.Max(0, w / 4)), y, Math.Min(160, Math.Max(80, w / 2)), 36);
                 bool visibleOnScreen = false;
                 foreach (Screen sc in Screen.AllScreens)
                 {
-                    if (sc.WorkingArea.IntersectsWith(rect)) { visibleOnScreen = true; break; }
+                    Rectangle inter = Rectangle.Intersect(sc.WorkingArea, titleGrab);
+                    if (inter.Width >= 80 && inter.Height >= 24) { visibleOnScreen = true; break; }
                 }
                 if (visibleOnScreen && w >= 600 && h >= 400)
                 {
@@ -337,10 +340,25 @@ namespace MemoV2
             {
                 Rectangle b = form.WindowState == FormWindowState.Normal ? form.Bounds : form.RestoreBounds;
                 Dictionary<string, object> s = new Dictionary<string, object>();
-                s["x"] = b.X;
-                s["y"] = b.Y;
-                s["w"] = b.Width;
-                s["h"] = b.Height;
+                if (b.Width >= 400 && b.Height >= 300)
+                {
+                    s["x"] = b.X;
+                    s["y"] = b.Y;
+                    s["w"] = b.Width;
+                    s["h"] = b.Height;
+                }
+                else if (File.Exists(WinStatePath))
+                {
+                    try
+                    {
+                        Dictionary<string, object> prev = NewJson().Deserialize<Dictionary<string, object>>(File.ReadAllText(WinStatePath, Encoding.UTF8));
+                        if (prev != null && prev.ContainsKey("x") && prev.ContainsKey("y") && prev.ContainsKey("w") && prev.ContainsKey("h"))
+                        {
+                            s["x"] = prev["x"]; s["y"] = prev["y"]; s["w"] = prev["w"]; s["h"] = prev["h"];
+                        }
+                    }
+                    catch { }
+                }
                 s["max"] = (form.WindowState == FormWindowState.Maximized);
                 s["desktopMonitor"] = desktopLayout.Monitor;
                 s["desktopRight"] = desktopLayout.Right;

@@ -9,7 +9,7 @@ namespace MemoV2
 {
     internal sealed class ReleaseUpdate
     {
-        const string Repository = "SnowBeatRain/memo-windows";
+        const string Repository = "now-hot/memo";
         const string LatestReleaseUrl = "https://api.github.com/repos/" + Repository + "/releases/latest";
 
         sealed class Release

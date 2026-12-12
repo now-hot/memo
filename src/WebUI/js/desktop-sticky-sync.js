@@ -69,16 +69,20 @@ const DesktopStickySync = (function () {
         if (ap !== bp) return bp - ap;
         return (b.modified || 0) - (a.modified || 0);
       });
-      return unlocked.slice(0, 60).map(n => ({
-        id: n.id,
-        title: n.title || '新备忘录',
-        preview: n.preview || '无附加文本',
-        color: n.stickyColor || 'auto',
-        pinned: stickySet.has(n.id),
-        todoDone: Number(n.todoDone) || 0,
-        todoTotal: Number(n.todoTotal) || 0,
-        modified: n.modified || 0,
-      }));
+      return unlocked.slice(0, 500).map(n => {
+        const folder = Store.getFolder(n.folderId);
+        return {
+          id: n.id,
+          title: n.title || '新备忘录',
+          preview: n.preview || '无附加文本',
+          folderName: folder ? folder.name : '',
+          color: n.stickyColor || 'auto',
+          pinned: stickySet.has(n.id),
+          todoDone: Number(n.todoDone) || 0,
+          todoTotal: Number(n.todoTotal) || 0,
+          modified: n.modified || 0,
+        };
+      });
     }
 
     async function syncDesktopNote(enabled = Store.settings.desktopNoteEnabled === true) {

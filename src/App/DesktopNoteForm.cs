@@ -498,7 +498,7 @@ namespace MemoV2
                 switch (themeColor)
                 {
                     case "paper":
-                        bgColor = Color.FromArgb(38, 41, 36);
+                        bgColor = Color.FromArgb(30, 31, 33);
                         tabBg = Color.FromArgb(133, 148, 131);
                         tabInk = Color.FromArgb(24, 30, 24);
                         break;
@@ -922,6 +922,12 @@ namespace MemoV2
                     {
                         height = Math.Max(minH, Math.Min(maxH, startBounds.Height + dy));
                     }
+                    else if (resizeDir.IndexOf('t') >= 0)
+                    {
+                        int newH = Math.Max(minH, Math.Min(maxH, startBounds.Height - dy));
+                        top = startBounds.Bottom - newH;
+                        height = newH;
+                    }
                     SetWindowPos(Handle, IntPtr.Zero, left, top, width, height, 0x0014);
                 }
             }
@@ -995,7 +1001,7 @@ namespace MemoV2
         {
             if (card == null || !card.Visible) return false;
             Rectangle area = card.RectangleToScreen(card.ClientRectangle);
-            return area.Contains(point) && point.Y >= area.Top + S(HeaderHeight);
+            return area.Contains(point);
         }
 
         protected override void WndProc(ref Message m)

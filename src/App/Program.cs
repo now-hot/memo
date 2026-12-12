@@ -85,8 +85,6 @@ namespace MemoV2
                         if (winPid == targetPid)
                         {
                             PostMessage(hWnd, WM_SHOWMAIN, IntPtr.Zero, IntPtr.Zero);
-                            if (IsIconic(hWnd)) ShowWindow(hWnd, 9);
-                            SetForegroundWindow(hWnd);
                             signaled = true;
                         }
                         return true;

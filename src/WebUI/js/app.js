@@ -66,6 +66,7 @@ const App = (function () {
     syncTraySettings: (announce) => syncTraySettings(announce),
     syncDesktopNote: (en) => desktopSync.syncDesktopNote(en),
     applyTheme: () => applyTheme(),
+    applyEditorLayout: () => applyEditorLayout(),
     pushDesktopNote: (seq, includeIndex) => desktopSync.pushDesktopNote(seq, includeIndex),
     renderAll: (autoSelect) => renderAll(autoSelect),
   });
@@ -124,8 +125,8 @@ const App = (function () {
           UI.toast('速记保存失败：' + e.message);
         } finally {
           if (payload && Number.isInteger(payload.sequence)) {
-            quickNoteSequence = payload.sequence;
-            await Bridge.call('finishQuickNote', { sequence: quickNoteSequence, saved });
+            quickNoteSequence = Math.max(quickNoteSequence, payload.sequence);
+            await Bridge.call('finishQuickNote', { sequence: payload.sequence, saved });
           }
         }
       }
@@ -133,7 +134,27 @@ const App = (function () {
     window.addEventListener('beforeunload', () => { Editor.flushPendingChange(); Store.flush(); });
 
     desktopSync.syncDesktopNote();
-    renderAll(true);
+    restoreLastSessionState();
+    renderAll(selectedIds.size === 0);
+  }
+
+  function restoreLastSessionState() {
+    const s = Store.settings || {};
+    if (s.lastNav && typeof s.lastNav === 'object') {
+      const k = s.lastNav.kind;
+      if (k === 'all' || k === 'trash' || k === 'attachments') nav = { kind: k };
+      else if (k === 'folder' && Store.getFolder(s.lastNav.id)) nav = { kind: 'folder', id: s.lastNav.id };
+      else if (k === 'smart' && Store.getSmartFolder(s.lastNav.id)) nav = { kind: 'smart', id: s.lastNav.id };
+    }
+    if (s.lastNoteId) {
+      const n = Store.getNote(s.lastNoteId);
+      if (n && !n.deletedAt && !Store.isFolderSealed(n.folderId)) {
+        selectedIds = new Set([n.id]);
+        activeNoteId = n.id;
+        lastClickedId = n.id;
+      }
+    }
+    updateViewModeClasses();
   }
 
   function paintStaticIcons() {
@@ -158,6 +179,13 @@ const App = (function () {
 
     $('#btn-new-folder').innerHTML = icon('folderPlus');
     $('#btn-settings').innerHTML = icon('gear');
+    if ($('#btn-empty-trash')) $('#btn-empty-trash').innerHTML = icon('trash');
+    if ($('#gm-move')) $('#gm-move').innerHTML = icon('move');
+    if ($('#gm-pin')) $('#gm-pin').innerHTML = icon('pin');
+    if ($('#gm-delete')) $('#gm-delete').innerHTML = icon('trash');
+    if ($('#gm-cancel')) $('#gm-cancel').innerHTML = icon('x');
+    if ($('#esb-focus')) $('#esb-focus').innerHTML = icon('focus');
+    if ($('#esb-shortcuts')) $('#esb-shortcuts').innerHTML = icon('keyboard');
 
     $('.lock-big').innerHTML = icon('lock');
     $('.empty-ic').innerHTML = '<img class="empty-brand-icon" src="assets/memo-icon.svg" alt="" aria-hidden="true">';
@@ -180,11 +208,41 @@ const App = (function () {
     Bridge.call('setTheme', { dark: isDark, style, accent });
   }
 
+  function applyEditorLayout() {
+    const s = Store.settings;
+    const fs = Math.max(12, Math.min(24, Number(s.editorFontSize) || 15.5));
+    s.editorFontSize = fs;
+    const widthMap = { standard: '780px', wide: '1040px', full: 'none' };
+    const maxW = widthMap[s.editorWidth] || '780px';
+    document.documentElement.style.setProperty('--editor-font-size', fs + 'px');
+    document.documentElement.style.setProperty('--editor-max-w', maxW);
+    $('#app').classList.toggle('list-collapsed', !!s.listCollapsed && s.viewMode !== 'gallery');
+    const zoomEl = $('#esb-zoom');
+    if (zoomEl) zoomEl.textContent = Math.round((fs / 15.5) * 100) + '%';
+    const focusEl = $('#esb-focus');
+    if (focusEl) {
+      focusEl.classList.toggle('active', !!s.listCollapsed);
+      focusEl.setAttribute('aria-pressed', String(!!s.listCollapsed));
+      focusEl.setAttribute('data-tip', s.listCollapsed ? '退出专注（显示列表）' : '专注模式（隐藏列表）');
+    }
+  }
+
+  function adjustEditorFontSize(delta) {
+    const cur = Number(Store.settings.editorFontSize) || 15.5;
+    const next = delta === 0 ? 15.5 : Math.max(12, Math.min(24, Math.round((cur + delta) * 2) / 2));
+    if (next === cur && delta !== 0) return;
+    Store.settings.editorFontSize = next;
+    applyEditorLayout();
+    Store.save();
+    UI.toast('正文字号：' + next + 'px');
+  }
+
   function applyLayoutSettings() {
     const s = Store.settings;
     document.documentElement.style.setProperty('--sb-w', (s.sidebarWidth || 224) + 'px');
     document.documentElement.style.setProperty('--list-w', (s.listWidth || 296) + 'px');
     $('#app').classList.toggle('sb-collapsed', !!s.sidebarCollapsed);
+    applyEditorLayout();
     updateViewModeClasses();
   }
 
@@ -305,9 +363,11 @@ const App = (function () {
     }));
 
     const rootSection = h('div', {
-      class: 'sb-sec-title',
-      ondragover: e => { if (dragPayload && dragPayload.type === 'folder') e.preventDefault(); },
+      class: 'sb-sec-title sb-hdr',
+      ondragover: e => { if (dragPayload && dragPayload.type === 'folder') { e.preventDefault(); rootSection.classList.add('drop-target'); } },
+      ondragleave: e => { if (!rootSection.contains(e.relatedTarget)) rootSection.classList.remove('drop-target'); },
       ondrop: e => {
+        rootSection.classList.remove('drop-target');
         if (dragPayload && dragPayload.type === 'folder') {
           e.preventDefault();
           moveFolderTo(dragPayload.folderId, null);
@@ -384,10 +444,28 @@ const App = (function () {
           type: 'button', 'aria-pressed': String(isSel),
           class: 'tag-chip' + (isSel ? ' active' : ''),
           text: '#' + tag,
-          'data-tip': cnt + ' 个备忘录 · 右键管理标签',
+          'data-tip': cnt + ' 个备忘录 · 可拖入备忘录打标 · 右键管理',
           'data-tag': tag,
           onclick: () => toggleTagFilter(tag),
           oncontextmenu: (e) => { e.preventDefault(); openTagContextMenu(tag, e.clientX, e.clientY); },
+          ondragover: (e) => { if (dragPayload && dragPayload.type === 'notes') { e.preventDefault(); chip.classList.add('drop-target'); } },
+          ondragleave: () => chip.classList.remove('drop-target'),
+          ondrop: async (e) => {
+            chip.classList.remove('drop-target');
+            if (!dragPayload || dragPayload.type !== 'notes') return;
+            e.preventDefault();
+            let applied = 0;
+            for (const id of dragPayload.ids) {
+              const n = Store.getNote(id);
+              if (!n || n.deletedAt || (n.locked && !Store.isUnlockedSession())) continue;
+              if ((n.tags || []).includes(tag)) continue;
+              const html = await Store.getNoteHtml(n);
+              const nextHtml = (html || '') + '<div>#' + esc(tag) + '</div>';
+              await Store.updateNoteHtml(n, nextHtml, true);
+              applied++;
+            }
+            if (applied) { renderAll(false); UI.toast('已为 ' + applied + ' 篇备忘录添加 #' + tag); }
+          },
         });
         cloud.appendChild(chip);
       });
@@ -462,26 +540,38 @@ const App = (function () {
     if (o.draggable && o.folderId) {
       row.addEventListener('dragstart', (e) => {
         dragPayload = { type: 'folder', folderId: o.folderId };
+        row.classList.add('dragging');
         e.dataTransfer.effectAllowed = 'move';
         e.dataTransfer.setData('text/plain', o.folderId);
         e.dataTransfer.setData('application/x-memo-item', 'folder');
       });
-      row.addEventListener('dragend', () => { dragPayload = null; });
+      row.addEventListener('dragend', () => { row.classList.remove('dragging'); dragPayload = null; });
     }
+
+    const isDescendantFolder = (ancestorId, targetId) => {
+      let cur = Store.getFolder(targetId);
+      while (cur) {
+        if (cur.id === ancestorId) return true;
+        cur = cur.parentId ? Store.getFolder(cur.parentId) : null;
+      }
+      return false;
+    };
 
     if (o.ondropNote || o.ondropFolder) {
       row.addEventListener('dragover', (e) => {
         if (!dragPayload) return;
         if (dragPayload.type === 'notes' && o.ondropNote) { e.preventDefault(); row.classList.add('drop-target'); }
-        else if (dragPayload.type === 'folder' && o.ondropFolder && dragPayload.folderId !== o.folderId) { e.preventDefault(); row.classList.add('drop-target'); }
+        else if (dragPayload.type === 'folder' && o.ondropFolder && dragPayload.folderId !== o.folderId && !isDescendantFolder(dragPayload.folderId, o.folderId)) {
+          e.preventDefault(); row.classList.add('drop-target');
+        }
       });
-      row.addEventListener('dragleave', () => row.classList.remove('drop-target'));
+      row.addEventListener('dragleave', (e) => { if (!row.contains(e.relatedTarget)) row.classList.remove('drop-target'); });
       row.addEventListener('drop', (e) => {
         e.preventDefault();
         row.classList.remove('drop-target');
         if (!dragPayload) return;
         if (dragPayload.type === 'notes' && o.ondropNote) o.ondropNote(dragPayload.ids);
-        else if (dragPayload.type === 'folder' && o.ondropFolder) o.ondropFolder(dragPayload.folderId);
+        else if (dragPayload.type === 'folder' && o.ondropFolder && !isDescendantFolder(dragPayload.folderId, o.folderId)) o.ondropFolder(dragPayload.folderId);
         dragPayload = null;
       });
     }
@@ -492,6 +582,10 @@ const App = (function () {
     cleanupEmptyActiveNote();
     nav = nextNav;
     galleryEditing = false;
+    if (nextNav && (nextNav.kind === 'all' || nextNav.kind === 'folder' || nextNav.kind === 'smart' || nextNav.kind === 'trash' || nextNav.kind === 'attachments')) {
+      Store.settings.lastNav = Object.assign({}, nextNav);
+      Store.save();
+    }
     updateViewModeClasses();
     renderAll(true);
   }
@@ -792,6 +886,10 @@ const App = (function () {
     const folder = Store.getFolder(note.folderId);
     const ts = getActiveSort().sortBy === 'created' ? note.created : note.modified;
 
+    const todoBadge = (!note.locked && note.todoTotal > 0)
+      ? h('span', { class: 'note-todo-pill' + (note.todoDone >= note.todoTotal ? ' done' : ''), text: note.todoDone + '/' + note.todoTotal })
+      : null;
+
     const row = h('div', {
       class: 'note-item' + (sel ? ' sel' : ''),
       'data-id': note.id,
@@ -803,7 +901,8 @@ const App = (function () {
         h('div', { class: 'ni-row1' },
           note.locked ? h('span', { class: 'ni-lock', html: icon(Store.isUnlockedSession() ? 'unlock' : 'lock') }) : null,
           Bridge.isWV2 && desktopSync.isDesktopStickyNote(note, stickySet) ? h('span', { class: 'ni-sticky', title: '桌面便利贴', html: icon('sticky') }) : null,
-          h('span', { class: 'ni-title', html: highlightMatchHtml(note.title || '新备忘录', q) })
+          h('span', { class: 'ni-title', html: highlightMatchHtml(note.title || '新备忘录', q) }),
+          todoBadge
         ),
         h('div', { class: 'ni-row2' },
           h('span', { class: 'ni-date', text: nav.kind === 'trash' ? restDaysText(note.deletedAt) : fmtListDate(ts) }),
@@ -822,6 +921,7 @@ const App = (function () {
     const q = searchQuery.trim();
     const sel = selectedIds.has(note.id);
     const ts = getActiveSort().sortBy === 'created' ? note.created : note.modified;
+    const folder = Store.getFolder(note.folderId);
     let prevBox;
     if (note.locked) {
       prevBox = h('div', { class: 'gcard-preview locked-prev', html: icon(Store.isUnlockedSession() ? 'unlock' : 'lock') });
@@ -830,10 +930,13 @@ const App = (function () {
     } else {
       const lines = (note.plain || '').split('\n').filter(Boolean).slice(1, 6);
       prevBox = h('div', { class: 'gcard-preview' },
-        h('div', { class: 'gp-title', text: note.title || '新备忘录' }),
-        lines.length ? lines.map(l => h('div', { text: l })) : h('div', { class: 'muted', text: '无附加文本' })
+        lines.length ? lines.map(l => h('div', { html: highlightMatchHtml(l, q) })) : h('div', { class: 'muted', text: '无附加文本' })
       );
     }
+
+    const metaParts = [nav.kind === 'trash' ? restDaysText(note.deletedAt) : fmtListDate(ts)];
+    if (folder && (nav.kind === 'all' || nav.kind === 'smart' || nav.kind === 'tags' || !!q)) metaParts.push(folder.name);
+    if (!note.locked && note.todoTotal > 0) metaParts.push('待办 ' + note.todoDone + '/' + note.todoTotal);
 
     const card = h('div', {
       class: 'gcard' + (sel ? ' sel' : ''),
@@ -856,8 +959,8 @@ const App = (function () {
     },
       prevBox,
       h('div', { class: 'gcard-meta' },
-        h('div', { class: 'gcard-title', html: highlightMatchHtml(note.title || '新备忘录', q) }),
-        h('div', { class: 'gcard-date', text: fmtListDate(ts) })
+        h('div', { class: 'gcard-title', html: (note.pinned ? '<span class="gcard-pin">' + icon('pin') + '</span>' : '') + highlightMatchHtml(note.title || '新备忘录', q) }),
+        h('div', { class: 'gcard-date', text: metaParts.join(' · ') })
       )
     );
     bindNoteDrag(card, note);
@@ -868,11 +971,12 @@ const App = (function () {
     elItem.addEventListener('dragstart', (e) => {
       const ids = selectedIds.has(note.id) ? Array.from(selectedIds) : [note.id];
       dragPayload = { type: 'notes', ids };
+      elItem.classList.add('dragging');
       e.dataTransfer.effectAllowed = 'move';
       e.dataTransfer.setData('text/plain', ids.join(','));
       e.dataTransfer.setData('application/x-memo-item', 'notes');
     });
-    elItem.addEventListener('dragend', () => { dragPayload = null; });
+    elItem.addEventListener('dragend', () => { elItem.classList.remove('dragging'); dragPayload = null; });
   }
 
   function restDaysText(deletedAt) {
@@ -908,6 +1012,70 @@ const App = (function () {
     $$('#notelist [data-id]').forEach(el => {
       el.classList.toggle('sel', selectedIds.has(el.getAttribute('data-id')));
     });
+    updateGalleryMultiBar();
+  }
+
+  function updateGalleryMultiBar() {
+    const bar = $('#gallery-multi-bar');
+    if (!bar) return;
+    const show = Store.settings.viewMode === 'gallery' && !galleryEditing && selectedIds.size > 1;
+    bar.hidden = !show;
+    if (show) {
+      $('#gallery-multi-text').textContent = '已选择 ' + selectedIds.size + ' 篇';
+      const gmMove = $('#gm-move');
+      if (gmMove) {
+        gmMove.innerHTML = icon(nav.kind === 'trash' ? 'recover' : 'move');
+        gmMove.setAttribute('data-tip', nav.kind === 'trash' ? '恢复所选' : '移到文件夹…');
+        gmMove.setAttribute('aria-label', nav.kind === 'trash' ? '恢复所选' : '移到文件夹');
+      }
+      $('#gm-pin').hidden = nav.kind === 'trash';
+    }
+  }
+
+  function updateEditorStatusBar(note) {
+    const bar = $('#editor-statusbar');
+    if (!bar) return;
+    if (!note || (note.locked && !Store.isUnlockedSession())) {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+    const txt = domToText($('#editor')) || '';
+    const chars = txt.replace(/\s/g, '').length;
+    $('#esb-words').textContent = chars + ' 字';
+    const todoEl = $('#esb-todo');
+    const items = $$('#editor ul.checklist > li');
+    if (items.length) {
+      const done = items.filter(li => li.getAttribute('data-checked') === 'true').length;
+      todoEl.textContent = '待办 ' + done + '/' + items.length;
+      todoEl.hidden = false;
+    } else {
+      todoEl.hidden = true;
+    }
+  }
+
+  function renderBacklinks(note) {
+    const box = $('#note-backlinks');
+    if (!box) return;
+    if (!note || note.deletedAt || (note.locked && !Store.isUnlockedSession()) || !Store.backlinksFor) {
+      box.hidden = true;
+      box.replaceChildren();
+      return;
+    }
+    const links = Store.backlinksFor(note.id);
+    if (!links.length) {
+      box.hidden = true;
+      box.replaceChildren();
+      return;
+    }
+    box.hidden = false;
+    box.replaceChildren(
+      h('div', { class: 'bl-hdr', text: '被 ' + links.length + ' 篇备忘录引用' }),
+      h('div', { class: 'bl-list' }, links.map(n => h('button', {
+        type: 'button', class: 'bl-chip', text: n.title || '新备忘录',
+        onclick: () => openNoteById(n.id),
+      })))
+    );
   }
 
   function cleanupEmptyActiveNote() {
@@ -934,6 +1102,8 @@ const App = (function () {
     const note = count === 1 ? Store.getNote(Array.from(selectedIds)[0]) : null;
     if (sealed || (note && note.locked && !Store.isUnlockedSession())) {
       Editor.load(null, '', true);
+      updateEditorStatusBar(null);
+      renderBacklinks(null);
       scroll.hidden = true; emptySc.hidden = true; multiSc.hidden = true; lockSc.hidden = false;
       $('.cs-title', lockSc).textContent = sealed ? '此文件夹已锁定' : '此备忘录已锁定';
       $('#lock-note-title').textContent = sealed ? getNavTitle() : note.title;
@@ -946,6 +1116,8 @@ const App = (function () {
 
     if (count === 0) {
       Editor.load(null, '', true);
+      updateEditorStatusBar(null);
+      renderBacklinks(null);
       scroll.hidden = true; lockSc.hidden = true; multiSc.hidden = true; emptySc.hidden = false;
       $('#empty-text').textContent = Store.data.notes.every(n => n.deletedAt) ? '点按笔记列表中的新建按钮，写下第一条备忘录' : '未选择备忘录';
       return;
@@ -953,6 +1125,8 @@ const App = (function () {
 
     if (count > 1) {
       Editor.load(null, '', true);
+      updateEditorStatusBar(null);
+      renderBacklinks(null);
       scroll.hidden = true; lockSc.hidden = true; emptySc.hidden = true; multiSc.hidden = false;
       $('#multi-text').textContent = '已选择 ' + count + ' 个备忘录';
       $('#multi-move').textContent = nav.kind === 'trash' ? '恢复所选' : '移到…';
@@ -962,6 +1136,10 @@ const App = (function () {
 
     if (!note) { selectedIds.clear(); return openEditorForSelection(); }
     activeNoteId = note.id;
+    if (!note.deletedAt && Store.settings.lastNoteId !== note.id) {
+      Store.settings.lastNoteId = note.id;
+      Store.save();
+    }
     if (Editor.currentNoteId !== note.id) Editor.load(null, '', true);
 
     lockSc.hidden = true; emptySc.hidden = true; multiSc.hidden = true; scroll.hidden = false;
@@ -973,6 +1151,10 @@ const App = (function () {
     if (generation !== editorSelectionGeneration || Store.getNote(note.id) !== note) return;
     Editor.load(note, html || '', isTrash);
     updateToolbarDisabledState();
+    updateEditorStatusBar(note);
+    renderBacklinks(note);
+    const activeQuery = searchQuery.trim();
+    if (activeQuery && !isTrash) Editor.runFind(activeQuery);
   }
 
   function updateDateHeader(note) {
@@ -1082,11 +1264,20 @@ const App = (function () {
     for (const id of Array.from(selectedIds)) {
       if (!visibleSet.has(id)) selectedIds.delete(id);
     }
+    const emptyTrashBtn = $('#btn-empty-trash');
+    if (emptyTrashBtn) emptyTrashBtn.hidden = !(nav.kind === 'trash' && list.length > 0);
+    const searchInp = $('#search');
+    if (searchInp) {
+      const scope = nav.kind === 'all' ? '全部备忘录' : getNavTitle();
+      searchInp.placeholder = scope ? ('在「' + scope + '」中搜索') : '搜索';
+    }
     if (selectedIds.size === 0 && autoSelectFirst && list.length > 0 && Store.settings.viewMode !== 'gallery') {
       selectedIds.add(list[0].id);
       activeNoteId = list[0].id;
       lastClickedId = list[0].id;
       renderNoteSelectionClasses();
+    } else {
+      updateGalleryMultiBar();
     }
     return openEditorForSelection();
   }
@@ -1101,6 +1292,17 @@ const App = (function () {
       if (tEl) tEl.innerHTML = highlightMatchHtml(note.title || '新备忘录', searchQuery.trim());
       if (dEl) dEl.textContent = fmtListDate(note.modified);
       if (pEl) pEl.innerHTML = buildSearchSnippet(note, searchQuery.trim());
+      const r1 = $('.ni-row1', itemEl);
+      if (r1) {
+        let pill = $('.note-todo-pill', r1);
+        if (!note.locked && note.todoTotal > 0) {
+          if (!pill) { pill = h('span', { class: 'note-todo-pill' }); r1.appendChild(pill); }
+          pill.textContent = note.todoDone + '/' + note.todoTotal;
+          pill.classList.toggle('done', note.todoDone >= note.todoTotal);
+        } else if (pill) {
+          pill.remove();
+        }
+      }
     } else if (!resultWindow) {
       renderNoteList();
       renderNoteSelectionClasses();
@@ -1110,16 +1312,22 @@ const App = (function () {
   async function onEditorChange(note, html) {
     const oldTags = (note.tags || []).join(',');
     const oldAttLen = (note.attachments || []).length;
+    const oldHasChk = !!note.hasChecklist;
+    const oldHasUnchk = !!note.hasUnchecked;
     try {
       await Store.updateNoteHtml(note, html, true);
     } catch (e) {
-      UI.toast('无法保存笔记修改：' + e.message);
+      UI.toast('无法保存笔记修改：' + e.message, { type: 'error' });
       return;
     }
     updateDateHeader(note);
+    updateEditorStatusBar(note);
     refreshNoteRowInList(note);
     const newTags = (note.tags || []).join(',');
-    if (oldTags !== newTags || oldAttLen !== (note.attachments || []).length) renderSidebar();
+    if (oldTags !== newTags || oldAttLen !== (note.attachments || []).length ||
+        oldHasChk !== !!note.hasChecklist || oldHasUnchk !== !!note.hasUnchecked) {
+      renderSidebar();
+    }
     if (note.id === Store.settings.desktopNoteId) desktopSync.pushDesktopNote(null, false);
   }
 
@@ -1163,7 +1371,7 @@ const App = (function () {
       galleryEditing = true;
       updateViewModeClasses();
     }
-    renderAll(false);
+    await renderAll(false);
     if (Store.settings.viewMode !== 'gallery') revealNoteRow(note);
     setTimeout(() => {
       const firstBlk = $('#editor').firstElementChild;
@@ -1176,18 +1384,47 @@ const App = (function () {
 
   async function deleteNotesWithConfirm(ids) {
     if (!ids || !ids.length) return;
+    const prevList = cachedVisibleList.slice();
+    const firstIdx = prevList.findIndex(n => ids.includes(n.id));
     if (nav.kind === 'trash') {
       const ok = await UI.confirm('永久删除备忘录？', '此操作无法撤销，这 ' + ids.length + ' 个备忘录将被彻底清除。', '永久删除', true);
       if (!ok) return;
       Store.purgeNotes(ids);
       UI.toast('已永久删除');
     } else {
+      const trashedIds = ids.filter(id => {
+        const n = Store.getNote(id);
+        return n && !Store.isNoteEmpty(n);
+      });
       Store.trashNotes(ids);
-      UI.toast(ids.length > 1 ? '已移到“最近删除” (' + ids.length + ')' : '已移到“最近删除”');
+      if (trashedIds.length) {
+        UI.toast(trashedIds.length > 1 ? '已移到“最近删除” (' + trashedIds.length + ')' : '已移到“最近删除”', {
+          action: {
+            label: '撤销',
+            onClick: () => {
+              Store.recoverNotes(trashedIds);
+              selectedIds = new Set([trashedIds[0]]);
+              activeNoteId = trashedIds[0];
+              renderAll(false);
+            },
+          },
+        });
+      } else {
+        UI.toast('已移除空白备忘录');
+      }
     }
     ids.forEach(id => selectedIds.delete(id));
     if (galleryEditing && selectedIds.size === 0) { galleryEditing = false; updateViewModeClasses(); }
-    renderAll(true);
+    if (selectedIds.size === 0 && firstIdx >= 0 && Store.settings.viewMode !== 'gallery') {
+      const remain = prevList.filter(n => !ids.includes(n.id));
+      const adj = remain[Math.min(firstIdx, remain.length - 1)];
+      if (adj) {
+        selectedIds = new Set([adj.id]);
+        activeNoteId = adj.id;
+        lastClickedId = adj.id;
+      }
+    }
+    renderAll(selectedIds.size === 0);
   }
 
   async function emptyTrash() {
@@ -1200,8 +1437,12 @@ const App = (function () {
     renderAll(true);
   }
 
-  function openNoteById(noteId) {
-    const n = Store.getNote(noteId);
+  async function openNoteById(noteId) {
+    let n = Store.getNote(noteId);
+    if (!n && Store.data.folders.some(f => Store.isFolderSealed(f.id))) {
+      const unlocked = await ensureUnlockedSession();
+      if (unlocked) n = Store.getNote(noteId);
+    }
     if (!n || n.deletedAt) { UI.toast('目标备忘录不存在或已删除'); return; }
     nav = { kind: 'all' };
     searchQuery = '';
@@ -1213,8 +1454,17 @@ const App = (function () {
     lastClickedId = n.id;
     if (Store.settings.viewMode === 'gallery') galleryEditing = true;
     updateViewModeClasses();
-    renderAll(false);
+    await renderAll(false);
     if (Store.settings.viewMode !== 'gallery') revealNoteRow(n);
+  }
+
+  function filterByTag(tag) {
+    const clean = String(tag || '').replace(/^#+/, '').toLowerCase();
+    if (!clean) return;
+    nav = { kind: 'tags', tags: [clean], match: 'all' };
+    galleryEditing = false;
+    updateViewModeClasses();
+    renderAll(true);
   }
 
   /* ---------------- 右键菜单与工具栏菜单 ---------------- */
@@ -1250,9 +1500,13 @@ const App = (function () {
   }
 
   function recoverToOriginal(ids) {
+    const fallbackUsed = ids.some(id => {
+      const n = Store.getNote(id);
+      return n && !Store.getFolder(n.folderId);
+    });
     Store.recoverNotes(ids);
     renderAll(true);
-    UI.toast('笔记已恢复');
+    UI.toast(fallbackUsed ? '原文件夹已删除，已恢复到「备忘录」' : '笔记已恢复');
   }
 
   function onNoteContextMenu(e, note) {
@@ -1354,12 +1608,18 @@ const App = (function () {
       message: hintStr ? ('密码提示：' + hintStr) : '输入密码以操作锁定的备忘录',
       body: pw,
       buttons: [{ label: '取消', value: null }, { label: '解锁', primary: true, value: () => pw.value }],
+      validate: async (val) => {
+        if (!val) return '请输入密码';
+        try {
+          const ok = await Store.unlockWithPassword(val);
+          if (!ok) { pw.select(); return '密码不正确，请重试'; }
+          return null;
+        } catch (e) {
+          return (e && e.message) || '解锁失败';
+        }
+      },
     });
     if (!res) return false;
-    let ok;
-    try { ok = await Store.unlockWithPassword(res); }
-    catch (e) { UI.toast(e.message); return false; }
-    if (!ok) { UI.toast('密码不正确'); return false; }
     renderAll(false);
     return true;
   }
@@ -1417,6 +1677,7 @@ const App = (function () {
     cachedVisibleList = [];
     ++editorSelectionGeneration;
     Editor.clearHistory();
+    if (typeof MediaViewer !== 'undefined') MediaViewer.close();
     UI.closeMenus(0);
     $$('#modal-layer .modal').reverse().forEach(box => { if (box._finish) box._finish(null); });
     Editor.load(null, '', true);
@@ -1473,20 +1734,39 @@ const App = (function () {
   function openLinesAndGridsPopover(anchor) {
     const note = activeNoteId ? Store.getNote(activeNoteId) : null;
     if (!note) return;
-    const grid = h('div', { class: 'lg-grid' });
+    const curPaper = note.paper || 'none';
+    const grid = h('div', { class: 'lg-grid', role: 'radiogroup', 'aria-label': '选择信纸横线与网格' });
     PAPER_OPTIONS.forEach(opt => {
-      const cell = h('div', {
-        class: 'lg-cell ' + opt.cls + ((note.paper || 'none') === opt.id ? ' active' : ''),
+      const isCur = curPaper === opt.id;
+      const cell = h('button', {
+        type: 'button',
+        role: 'radio',
+        'aria-checked': String(isCur),
+        class: 'lg-cell ' + opt.cls + (isCur ? ' active' : ''),
         onclick: () => {
           note.paper = opt.id;
           Editor.updatePaper(opt.id);
           Store.save();
           UI.closeMenus();
+          if (anchor && anchor.isConnected) anchor.focus();
         },
       }, h('span', { text: opt.label }));
       grid.appendChild(cell);
     });
-    UI.popover(grid, anchor, { alignRight: true });
+    grid.addEventListener('keydown', (e) => {
+      const cells = Array.from(grid.children);
+      const idx = cells.indexOf(document.activeElement);
+      if (idx < 0) return;
+      let next = -1;
+      if (e.key === 'ArrowRight') next = (idx + 1) % cells.length;
+      else if (e.key === 'ArrowLeft') next = (idx - 1 + cells.length) % cells.length;
+      else if (e.key === 'ArrowDown') next = Math.min(cells.length - 1, idx + 4);
+      else if (e.key === 'ArrowUp') next = Math.max(0, idx - 4);
+      if (next >= 0) { e.preventDefault(); cells[next].focus(); }
+    });
+    UI.popover(grid, anchor, { alignRight: true, allowFocus: true });
+    const activeCell = grid.querySelector('.lg-cell.active') || grid.firstElementChild;
+    if (activeCell) activeCell.focus();
   }
 
   function openNoteMoreMenu(btn) {
@@ -1518,7 +1798,7 @@ const App = (function () {
       { label: '在备忘录中查找…', icon: 'search', shortcut: 'Ctrl+F', disabled: lockedOut, action: () => Editor.openFindBar(false) },
       { label: '查找与替换…', icon: 'rename', shortcut: 'Ctrl+H', disabled: lockedOut, action: () => Editor.openFindBar(true) },
       { label: '移到文件夹…', icon: 'move', submenu: moveSubmenuItems([note.id]) },
-      { label: '横线与网格…', icon: 'lines', disabled: lockedOut, action: () => setTimeout(() => openLinesAndGridsPopover(btn), 10) },
+      { label: '横线与网格…', icon: 'lines', disabled: lockedOut, action: () => openLinesAndGridsPopover(btn) },
       { sep: true },
       {
         label: '清单批量操作', icon: 'checklist', disabled: lockedOut, submenu: [
@@ -1679,38 +1959,52 @@ const App = (function () {
     );
     modeSel.value = initial ? initial.mode : 'all';
 
-    const rulesBox = h('div', { class: 'form-grid' });
+    const tagListId = 'sf-tags-' + uid();
+    const tagDatalist = h('datalist', { id: tagListId }, Store.allTags().map(([t]) => h('option', { value: t })));
+    const matchBadge = h('span', { class: 'sf-match-badge' });
+    const rulesBox = h('div', { class: 'sf-rules' });
     const rules = (initial && initial.rules && initial.rules.length)
       ? JSON.parse(JSON.stringify(initial.rules))
       : [{ field: 'checklist', op: 'unchecked', value: '' }];
 
-    function renderRules() {
-      rulesBox.innerHTML = '';
+    const updateMatchPreview = () => {
+      const candidate = { mode: modeSel.value, rules };
+      const cnt = Store.data.notes.filter(n => !n.deletedAt && Store.matchSmartFolder(n, candidate)).length;
+      matchBadge.textContent = '当前匹配 ' + cnt + ' 篇';
+    };
+    modeSel.onchange = updateMatchPreview;
+
+    function renderRules(focusRowIdx) {
+      rulesBox.replaceChildren();
       rules.forEach((r, idx) => {
-        const fieldSel = h('select', { style: { flex: '1' } },
+        const fieldSel = h('select', { style: { flex: '1' }, 'aria-label': '筛选字段' },
           h('option', { value: 'tag', text: '标签' }),
           h('option', { value: 'checklist', text: '清单' }),
           h('option', { value: 'edited', text: '编辑时间' }),
           h('option', { value: 'created', text: '创建时间' }),
-          h('option', { value: 'attachment', text: '附件/表格' }),
+          h('option', { value: 'attachment', text: '附件/媒体/表格' }),
           h('option', { value: 'pinned', text: '置顶状态' }),
           h('option', { value: 'locked', text: '锁定状态' }),
           h('option', { value: 'text', text: '包含关键词' })
         );
         fieldSel.value = r.field;
 
-        const opSel = h('select', { style: { flex: '1' } });
-        const valInp = h('input', { class: 'modal-input', style: { flex: '1' }, type: 'text', value: r.value || '' });
+        const opSel = h('select', { style: { flex: '1' }, 'aria-label': '筛选条件' });
+        const valInp = h('input', { class: 'modal-input', style: { flex: '1' }, type: 'text', value: r.value || '', 'aria-label': '筛选值' });
 
         const syncControls = () => {
-          opSel.innerHTML = '';
+          opSel.replaceChildren();
           valInp.hidden = true;
+          valInp.type = 'text';
+          valInp.removeAttribute('min');
+          valInp.removeAttribute('list');
           if (r.field === 'tag') {
             [['is', '包含指定标签'], ['not', '不含指定标签'], ['any_tag', '带有任意标签'], ['no_tag', '没有任何标签']].forEach(([v, t]) => opSel.appendChild(h('option', { value: v, text: t })));
             opSel.value = ['is', 'not', 'any_tag', 'no_tag'].includes(r.op) ? r.op : 'is';
             r.op = opSel.value;
             valInp.hidden = !(r.op === 'is' || r.op === 'not');
             valInp.placeholder = '标签名（不含#）';
+            valInp.setAttribute('list', tagListId);
           } else if (r.field === 'checklist') {
             [['has', '包含清单'], ['unchecked', '有未完成项'], ['checked_only', '全部已完成'], ['none', '不含清单']].forEach(([v, t]) => opSel.appendChild(h('option', { value: v, text: t })));
             opSel.value = ['has', 'unchecked', 'checked_only', 'none'].includes(r.op) ? r.op : 'has';
@@ -1720,10 +2014,12 @@ const App = (function () {
             opSel.value = r.op === 'older' ? 'older' : 'within';
             r.op = opSel.value;
             valInp.hidden = false;
+            valInp.type = 'number';
+            valInp.min = '1';
             if (!r.value) { r.value = '7'; valInp.value = '7'; }
             valInp.placeholder = '天数';
           } else if (r.field === 'attachment') {
-            [['has', '包含图片或表格'], ['none', '无附件']].forEach(([v, t]) => opSel.appendChild(h('option', { value: v, text: t })));
+            [['has', '包含图片、文件或表格'], ['none', '无附件']].forEach(([v, t]) => opSel.appendChild(h('option', { value: v, text: t })));
             opSel.value = r.op === 'none' ? 'none' : 'has';
             r.op = opSel.value;
           } else if (r.field === 'pinned' || r.field === 'locked') {
@@ -1737,36 +2033,56 @@ const App = (function () {
             valInp.hidden = false;
             valInp.placeholder = '输入关键词';
           }
+          updateMatchPreview();
         };
         syncControls();
 
         fieldSel.onchange = () => { r.field = fieldSel.value; r.op = ''; r.value = ''; valInp.value = ''; syncControls(); };
         opSel.onchange = () => { r.op = opSel.value; syncControls(); };
-        valInp.oninput = () => { r.value = valInp.value; };
+        valInp.oninput = () => { r.value = valInp.value; updateMatchPreview(); };
 
         const delBtn = h('button', {
-          class: 'tb-btn small', html: icon('x'),
+          type: 'button',
+          class: 'tb-btn small', html: icon('x'), 'aria-label': '删除此条件',
           disabled: rules.length <= 1,
-          onclick: () => { rules.splice(idx, 1); renderRules(); },
+          onclick: () => { rules.splice(idx, 1); renderRules(Math.max(0, idx - 1)); },
         });
-        rulesBox.appendChild(h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center' } }, fieldSel, opSel, valInp, delBtn));
+        rulesBox.appendChild(h('div', { class: 'sf-rule-row' }, fieldSel, opSel, valInp, delBtn));
       });
+      if (focusRowIdx != null && rulesBox.children[focusRowIdx]) {
+        const sel = rulesBox.children[focusRowIdx].querySelector('select');
+        if (sel) sel.focus();
+      }
+      updateMatchPreview();
     }
     renderRules();
 
     const addRuleBtn = h('button', {
-      class: 'pill-btn', style: { alignSelf: 'flex-start' }, text: '+ 添加筛选条件',
-      onclick: () => { rules.push({ field: 'tag', op: 'any_tag', value: '' }); renderRules(); },
+      type: 'button',
+      class: 'pill-btn', text: '+ 添加筛选条件',
+      onclick: () => { rules.push({ field: 'tag', op: 'any_tag', value: '' }); renderRules(rules.length - 1); },
     });
+    const footerBar = h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' } }, addRuleBtn, matchBadge);
 
-    const body = h('div', { class: 'form-grid' }, nameInp, modeSel, rulesBox, addRuleBtn);
+    const body = h('div', { class: 'form-grid' }, nameInp, modeSel, rulesBox, footerBar, tagDatalist);
     const res = await UI.modal({
       wide: true,
       icon: 'smart',
       title: existing ? '编辑智能文件夹' : '新建智能文件夹',
       body,
       buttons: [{ label: '取消', value: null }, { label: '好', primary: true, value: () => ({ name: nameInp.value.trim(), mode: modeSel.value, rules }) }],
-      validate: v => !v.name ? '请输入智能文件夹名称' : null,
+      validate: v => {
+        if (!v.name) return '请输入智能文件夹名称';
+        for (const r of v.rules) {
+          if (r.field === 'tag' && (r.op === 'is' || r.op === 'not') && !String(r.value || '').trim()) return '请填写要筛选的标签名';
+          if (r.field === 'text' && !String(r.value || '').trim()) return '请填写要筛选的关键词';
+          if (r.field === 'edited' || r.field === 'created') {
+            const d = Number(r.value);
+            if (!Number.isFinite(d) || d <= 0) return '天数必须为大于 0 的数字';
+          }
+        }
+        return null;
+      },
     });
     if (!res) return;
     const sf = { id: existing ? existing.id : ('sf_' + uid()), name: res.name, mode: res.mode, rules: res.rules, sortBy: existing ? existing.sortBy : null, sortDir: existing ? existing.sortDir : null };
@@ -1862,7 +2178,7 @@ const App = (function () {
     });
     clearBtn.onclick = () => {
       applySearchDebounced.cancel();
-      searchInp.value = ''; searchQuery = ''; clearBtn.hidden = true;
+      searchInp.value = ''; searchQuery = ''; searchQuickFilter = null; clearBtn.hidden = true;
       searchInp.focus();
       renderFilteredOnly(true);
     };
@@ -1873,11 +2189,22 @@ const App = (function () {
     noteList.addEventListener('keydown', (e) => {
       const list = cachedVisibleList.length ? cachedVisibleList : getFilteredNotes();
       if (!list.length) return;
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      const isGalleryGrid = Store.settings.viewMode === 'gallery' && !galleryEditing;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || (isGalleryGrid && (e.key === 'ArrowLeft' || e.key === 'ArrowRight'))) {
         e.preventDefault();
+        let stepDelta = 1;
+        if (isGalleryGrid && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+          const cards = $$('.gcard', noteList);
+          if (cards.length > 1) {
+            const top0 = cards[0].offsetTop;
+            const cols = cards.findIndex(c => c.offsetTop > top0);
+            stepDelta = cols > 0 ? cols : 1;
+          }
+        }
+        const dir = (e.key === 'ArrowDown' || e.key === 'ArrowRight') ? stepDelta : -stepDelta;
         const cursorId = activeNoteId || (selectedIds.has(rangeEndId) ? rangeEndId : lastClickedId);
         const curIdx = list.findIndex(n => n.id === cursorId);
-        const nextIdx = e.key === 'ArrowDown' ? Math.min(list.length - 1, curIdx + 1) : Math.max(0, curIdx - 1);
+        const nextIdx = Math.max(0, Math.min(list.length - 1, (curIdx < 0 ? 0 : curIdx + dir)));
         const next = list[nextIdx];
         if (next) {
           const anchor = e.shiftKey ? list.findIndex(n => n.id === lastClickedId && selectedIds.has(n.id)) : -1;
@@ -1951,6 +2278,65 @@ const App = (function () {
       if (!activeNoteId) return;
       recoverToOriginal([activeNoteId]);
     };
+    const permDelBtn = $('#btn-perm-delete');
+    if (permDelBtn) permDelBtn.onclick = () => { if (activeNoteId) deleteNotesWithConfirm([activeNoteId]); };
+    const emptyTrashBtn = $('#btn-empty-trash');
+    if (emptyTrashBtn) emptyTrashBtn.onclick = () => emptyTrash();
+
+    // Gallery multi-select bar
+    const gmMove = $('#gm-move');
+    if (gmMove) gmMove.onclick = (e) => {
+      const ids = Array.from(selectedIds);
+      if (nav.kind === 'trash') recoverToOriginal(ids);
+      else UI.menuFor(e.currentTarget, moveSubmenuItems(ids));
+    };
+    const gmPin = $('#gm-pin');
+    if (gmPin) gmPin.onclick = () => {
+      const ids = Array.from(selectedIds);
+      const allPinned = ids.every(id => Store.getNote(id) && Store.getNote(id).pinned);
+      ids.forEach(id => { const n = Store.getNote(id); if (n) n.pinned = !allPinned; });
+      Store.save();
+      renderAll(false);
+    };
+    const gmDel = $('#gm-delete');
+    if (gmDel) gmDel.onclick = () => deleteNotesWithConfirm(Array.from(selectedIds));
+    const gmCancel = $('#gm-cancel');
+    if (gmCancel) gmCancel.onclick = () => { selectedIds.clear(); activeNoteId = null; renderNoteSelectionClasses(); };
+
+    // Editor status bar controls
+    const esbFocus = $('#esb-focus');
+    if (esbFocus) esbFocus.onclick = () => {
+      Store.settings.listCollapsed = !Store.settings.listCollapsed;
+      applyEditorLayout();
+      Store.save();
+    };
+    const esbZoom = $('#esb-zoom');
+    if (esbZoom) esbZoom.onclick = (e) => {
+      UI.menuFor(e.currentTarget, [
+        { header: '正文字号与页宽' },
+        { label: '放大字号', shortcut: 'Ctrl+=', action: () => adjustEditorFontSize(1.5) },
+        { label: '缩小字号', shortcut: 'Ctrl+-', action: () => adjustEditorFontSize(-1.5) },
+        { label: '重置默认 (15.5px)', shortcut: 'Ctrl+0', action: () => adjustEditorFontSize(0) },
+        { sep: true },
+        { label: '标准页宽 (780px)', checked: (Store.settings.editorWidth || 'standard') === 'standard', action: () => { Store.settings.editorWidth = 'standard'; applyEditorLayout(); Store.save(); } },
+        { label: '宽屏页宽 (1040px)', checked: Store.settings.editorWidth === 'wide', action: () => { Store.settings.editorWidth = 'wide'; applyEditorLayout(); Store.save(); } },
+        { label: '全宽铺满', checked: Store.settings.editorWidth === 'full', action: () => { Store.settings.editorWidth = 'full'; applyEditorLayout(); Store.save(); } },
+      ], { alignRight: true });
+    };
+    const esbShortcuts = $('#esb-shortcuts');
+    if (esbShortcuts) esbShortcuts.onclick = () => openShortcutsModal();
+
+    window.addEventListener('memo:save-status', (e) => {
+      const saveEl = $('#esb-save');
+      if (!saveEl) return;
+      const st = e.detail && e.detail.status;
+      if (st === 'saving') { saveEl.textContent = '保存中…'; saveEl.classList.remove('is-err'); saveEl.onclick = null; }
+      else if (st === 'error') {
+        saveEl.textContent = '保存失败 · 点击重试';
+        saveEl.classList.add('is-err');
+        saveEl.onclick = () => Store.flush(false);
+      } else { saveEl.textContent = '已保存'; saveEl.classList.remove('is-err'); saveEl.onclick = null; }
+    });
 
     $('#lock-form').addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -1989,7 +2375,8 @@ const App = (function () {
   }
 
   function bindResizers() {
-    const setupDrag = (resizer, onMove) => {
+    const MIN_EDITOR = 320;
+    const setupDrag = (resizer, onMove, onReset, onKeyDelta) => {
       resizer.addEventListener('mousedown', (e) => {
         e.preventDefault();
         resizer.classList.add('dragging');
@@ -1998,28 +2385,115 @@ const App = (function () {
           resizer.classList.remove('dragging');
           window.removeEventListener('mousemove', move);
           window.removeEventListener('mouseup', up);
+          window.removeEventListener('blur', up);
           Store.save();
         };
         window.addEventListener('mousemove', move);
         window.addEventListener('mouseup', up);
+        window.addEventListener('blur', up);
+      });
+      resizer.addEventListener('dblclick', () => { onReset(); Store.save(); });
+      resizer.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+          e.preventDefault();
+          onKeyDelta(e.key === 'ArrowRight' ? 16 : -16);
+          Store.save();
+        }
       });
     };
-    setupDrag($('#rs-sidebar'), (x) => {
-      const w = Math.max(170, Math.min(360, x));
+    const applySbWidth = (raw) => {
+      const listW = Store.settings.listCollapsed ? 0 : ($('#listpane').offsetWidth + 1);
+      const maxSb = Math.max(170, Math.min(360, window.innerWidth - listW - MIN_EDITOR));
+      const w = Math.max(170, Math.min(maxSb, raw));
       Store.settings.sidebarWidth = w;
       document.documentElement.style.setProperty('--sb-w', w + 'px');
-    });
-    setupDrag($('#rs-list'), (x) => {
+    };
+    const applyListWidth = (raw) => {
       const sbW = Store.settings.sidebarCollapsed ? 0 : ($('#sidebar').offsetWidth + 1);
-      const w = Math.max(230, Math.min(500, x - sbW));
+      const maxList = Math.max(230, Math.min(500, window.innerWidth - sbW - MIN_EDITOR));
+      const w = Math.max(230, Math.min(maxList, raw));
       Store.settings.listWidth = w;
       document.documentElement.style.setProperty('--list-w', w + 'px');
-    });
+    };
+    setupDrag($('#rs-sidebar'), (x) => applySbWidth(x), () => applySbWidth(224), (d) => applySbWidth((Store.settings.sidebarWidth || 224) + d));
+    setupDrag($('#rs-list'), (x) => {
+      const sbW = Store.settings.sidebarCollapsed ? 0 : ($('#sidebar').offsetWidth + 1);
+      applyListWidth(x - sbW);
+    }, () => applyListWidth(296), (d) => applyListWidth((Store.settings.listWidth || 296) + d));
+  }
+
+  function openShortcutsModal() {
+    const groups = [
+      ['全局与导航', [
+        ['新建备忘录', 'Ctrl + N'],
+        ['立即保存', 'Ctrl + S'],
+        ['隐藏/显示文件夹栏', 'Ctrl + Alt + S'],
+        ['列表 / 画廊视图', 'Ctrl + 1 / 2'],
+        ['全局搜索', 'Ctrl + Shift + F'],
+        ['篇内查找 / 替换', 'Ctrl + F / H'],
+        ['打印当前备忘录', 'Ctrl + P'],
+        ['放大 / 缩小 / 重置字号', 'Ctrl + = / - / 0'],
+        ['立即锁定加密库', 'Ctrl + L'],
+        ['打开设置 / 快捷键速查', 'Ctrl + , / /'],
+      ]],
+      ['富文本与标记', [
+        ['标题 / 小标题 / 副标题 / 正文', 'Ctrl + Shift + T/H/J/B'],
+        ['等宽代码块 / 块引用', 'Ctrl + Shift + M / Ctrl + \''],
+        ['待办清单 / 符号 / 短划 / 编号', 'Ctrl + Shift + L/7/8/9'],
+        ['粗体 / 斜体 / 下划线 / 删除线', 'Ctrl + B/I/U / Shift+S'],
+        ['五色高亮 / 插入链接', 'Ctrl + Shift + E / Ctrl + K'],
+        ['纯文本粘贴 / 插入表格', 'Ctrl + Shift + V / Alt + T'],
+        ['折叠 / 展开当前章节', 'Ctrl + Alt + [ / ]'],
+        ['快速链接 / 数学求值', '输入 >> / 算式后输入 ='],
+      ]],
+    ];
+    const body = h('div', { class: 'form-grid' }, groups.map(([title, rows]) =>
+      h('div', null,
+        h('div', { class: 'form-sec', text: title }),
+        h('div', { class: 'kbd-grid' }, rows.map(([label, key]) =>
+          h('div', { class: 'kbd-row' }, h('span', { text: label }), h('kbd', { class: 'kbd-key', text: key }))
+        ))
+      )
+    ));
+    UI.modal({ wide: true, title: '快捷键与魔法语法速查', body, buttons: [{ label: '知道了', primary: true, value: true }] });
   }
 
   function bindGlobalShortcuts() {
+    // Provide native-like Cut/Copy/Paste/Select All context menu for all <input>/<textarea> controls
+    document.addEventListener('contextmenu', (e) => {
+      const inp = e.target && e.target.closest ? e.target.closest('input, textarea') : null;
+      if (!inp || inp.type === 'checkbox' || inp.type === 'radio') return;
+      e.preventDefault();
+      const hasSel = inp.selectionStart !== inp.selectionEnd;
+      const isPw = inp.type === 'password';
+      const ro = inp.readOnly || inp.disabled;
+      UI.menu([
+        !ro && !isPw ? { label: '剪切', icon: 'scissors', shortcut: 'Ctrl+X', disabled: !hasSel, action: () => { inp.focus(); document.execCommand('cut'); } } : null,
+        !isPw ? { label: '复制', icon: 'copy', shortcut: 'Ctrl+C', disabled: !hasSel, action: () => { inp.focus(); document.execCommand('copy'); } } : null,
+        !ro ? { label: '粘贴', icon: 'clipboard', shortcut: 'Ctrl+V', action: async () => {
+          inp.focus();
+          try {
+            const text = await navigator.clipboard.readText();
+            if (text != null) {
+              const s = inp.selectionStart || 0, en = inp.selectionEnd || 0;
+              inp.setRangeText(text, s, en, 'end');
+              inp.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+          } catch (err) { document.execCommand('paste'); }
+        } } : null,
+        { sep: true },
+        { label: '全选', shortcut: 'Ctrl+A', action: () => { inp.focus(); inp.select(); } },
+      ], e.clientX, e.clientY);
+    });
+
     document.addEventListener('keydown', async (e) => {
       if ($('#modal-layer').firstChild) return;
+      if (typeof MediaViewer !== 'undefined' && MediaViewer.isOpen()) return;
+      if (e.key === 'Escape' && Store.settings.viewMode === 'gallery' && galleryEditing && !UI.isMenuOpen() && $('#findbar').hidden) {
+        e.preventDefault();
+        $('#btn-back').click();
+        return;
+      }
       const mod = e.ctrlKey || e.metaKey;
       if (!mod) return;
       const k = e.key.toLowerCase();
@@ -2035,15 +2509,15 @@ const App = (function () {
           await Store.flushForUpdate();
           UI.toast('已保存');
         } catch (err) {
-          UI.toast('保存失败：' + err.message);
+          UI.toast('保存失败：' + err.message, { type: 'error' });
         }
-      } else if (k === 's' && e.altKey) {
+      } else if (k === 's' && e.altKey && !e.shiftKey) {
         e.preventDefault();
         $('#btn-sidebar').click();
-      } else if (k === '1' && !e.shiftKey) {
+      } else if (k === '1' && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         setViewMode('list');
-      } else if (k === '2' && !e.shiftKey) {
+      } else if (k === '2' && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         setViewMode('gallery');
       } else if ((k === 'f' && e.altKey) || (k === 'f' && e.shiftKey)) {
@@ -2056,14 +2530,43 @@ const App = (function () {
         $('#search').select();
       } else if (k === 'f' && !e.altKey && !e.shiftKey) {
         e.preventDefault();
-        const inEditor = $('#editor').contains(document.activeElement) || document.activeElement === $('#editor');
-        if (inEditor && activeNoteId) Editor.openFindBar(false);
-        else { $('#search').focus(); $('#search').select(); }
+        if (nav.kind === 'attachments') {
+          $('#att-search').focus();
+          $('#att-search').select();
+        } else {
+          const inEditorOrFind = $('#editor').contains(document.activeElement)
+            || document.activeElement === $('#editor')
+            || $('#findbar').contains(document.activeElement)
+            || (Store.settings.viewMode === 'gallery' && galleryEditing);
+          if (inEditorOrFind && activeNoteId) Editor.openFindBar(false);
+          else { $('#search').focus(); $('#search').select(); }
+        }
       } else if (k === 'h' && !e.shiftKey && !e.altKey) {
-        if (activeNoteId) { e.preventDefault(); Editor.openFindBar(true); }
+        if (activeNoteId && nav.kind !== 'attachments') { e.preventDefault(); Editor.openFindBar(true); }
       } else if (k === 'p' && !e.shiftKey && !e.altKey) {
-        if (activeNoteId) { e.preventDefault(); Bridge.call('print'); }
-      } else if (k === ',') {
+        const curNote = activeNoteId ? Store.getNote(activeNoteId) : null;
+        const canPrint = !!curNote && nav.kind !== 'attachments'
+          && !(Store.settings.viewMode === 'gallery' && !galleryEditing)
+          && !(curNote.locked && !Store.isUnlockedSession());
+        if (canPrint) { e.preventDefault(); Bridge.call('print'); }
+      } else if ((e.key === '=' || e.key === '+') && !e.altKey) {
+        e.preventDefault();
+        adjustEditorFontSize(1.5);
+      } else if (e.key === '-' && !e.altKey) {
+        e.preventDefault();
+        adjustEditorFontSize(-1.5);
+      } else if (e.key === '0' && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        adjustEditorFontSize(0);
+      } else if (k === 'l' && !e.shiftKey && !e.altKey) {
+        if (Store.hasPassword() && Store.isUnlockedSession()) {
+          e.preventDefault();
+          lockWorkspace();
+        }
+      } else if (k === '/' && !e.altKey) {
+        e.preventDefault();
+        openShortcutsModal();
+      } else if (k === ',' && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         settingsModal.open();
       }
@@ -2074,6 +2577,7 @@ const App = (function () {
     boot,
     onEditorChange,
     openNoteById,
+    filterByTag,
     onSessionLocked,
   };
 })();

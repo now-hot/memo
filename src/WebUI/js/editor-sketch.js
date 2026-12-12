@@ -1,4 +1,4 @@
-/* 内置手绘涂鸦画板（HiDPI 适配 + 轻量矢量笔迹撤销栈 + 快捷键） */
+/* 内置手绘涂鸦画板（离屏缓存层 + 真橡皮擦 + 暗色/网格画纸 + Esc 防误丢） */
 'use strict';
 
 const EditorSketch = (function () {
@@ -10,18 +10,23 @@ const EditorSketch = (function () {
     if (hooks.isReadOnly() || !owner) return;
 
     const dpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
-    let tool = 'pen'; // pen | marker | eraser | line | rect | arrow
-    let color = '#2B2E2A';
+    const isDarkTheme = document.documentElement.getAttribute('data-theme') === 'dark';
+    let tool = 'pen'; // pen | marker | eraser | line | arrow | rect | ellipse
+    let paperBg = targetImg ? 'white' : (isDarkTheme ? 'dark' : 'white'); // white | dark | grid | transparent
+    let color = paperBg === 'dark' ? '#F0EFEA' : '#2B2E2A';
     let size = 3.5;
 
     let baseImage = null;
-    let baseCleared = false;
     const strokes = [];
     const redoStrokes = [];
     let activeStroke = null;
 
     const canvas = h('canvas', { width: String(LOGICAL_W * dpr), height: String(LOGICAL_H * dpr) });
     const ctx = canvas.getContext('2d');
+    const inkCanvas = document.createElement('canvas');
+    inkCanvas.width = LOGICAL_W * dpr;
+    inkCanvas.height = LOGICAL_H * dpr;
+    const inkCtx = inkCanvas.getContext('2d');
 
     if (targetImg && targetImg.src) {
       baseImage = await new Promise((resolve) => {
@@ -33,90 +38,148 @@ const EditorSketch = (function () {
       });
     }
 
-    function drawStroke(st) {
+    function drawStrokeOn(targetCtx, st) {
       if (st.tool === 'clear') {
-        ctx.save();
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
-        ctx.restore();
+        targetCtx.save();
+        targetCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        targetCtx.clearRect(0, 0, LOGICAL_W, LOGICAL_H);
+        targetCtx.restore();
         return;
       }
-      ctx.save();
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
+      targetCtx.save();
+      targetCtx.lineCap = 'round';
+      targetCtx.lineJoin = 'round';
       if (st.tool === 'pen' || st.tool === 'eraser' || st.tool === 'marker') {
         const pts = st.points;
-        if (!pts || !pts.length) { ctx.restore(); return; }
-        ctx.globalAlpha = st.tool === 'marker' ? 0.32 : 1;
-        ctx.strokeStyle = st.tool === 'eraser' ? '#FFFFFF' : st.color;
-        ctx.lineWidth = st.tool === 'eraser' ? st.size * 5 : (st.tool === 'marker' ? st.size * 4.5 : st.size);
-        ctx.beginPath();
-        ctx.moveTo(pts[0].x, pts[0].y);
-        if (pts.length === 1) {
-          ctx.lineTo(pts[0].x + 0.01, pts[0].y + 0.01);
+        if (!pts || !pts.length) { targetCtx.restore(); return; }
+        if (st.tool === 'eraser') {
+          targetCtx.globalCompositeOperation = 'destination-out';
+          targetCtx.strokeStyle = 'rgba(0,0,0,1)';
+          targetCtx.lineWidth = st.size * 5;
         } else {
-          for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+          targetCtx.globalAlpha = st.tool === 'marker' ? 0.32 : 1;
+          targetCtx.strokeStyle = st.color;
+          targetCtx.lineWidth = st.tool === 'marker' ? st.size * 4.5 : st.size;
         }
-        ctx.stroke();
+        targetCtx.beginPath();
+        targetCtx.moveTo(pts[0].x, pts[0].y);
+        if (pts.length === 1) {
+          targetCtx.lineTo(pts[0].x + 0.01, pts[0].y + 0.01);
+        } else {
+          for (let i = 1; i < pts.length; i++) targetCtx.lineTo(pts[i].x, pts[i].y);
+        }
+        targetCtx.stroke();
       } else {
-        ctx.strokeStyle = st.color;
-        ctx.lineWidth = st.size;
-        ctx.beginPath();
+        targetCtx.strokeStyle = st.color;
+        targetCtx.lineWidth = st.size;
+        targetCtx.beginPath();
         if (st.tool === 'line' || st.tool === 'arrow') {
-          ctx.moveTo(st.x1, st.y1);
-          ctx.lineTo(st.x2, st.y2);
+          targetCtx.moveTo(st.x1, st.y1);
+          targetCtx.lineTo(st.x2, st.y2);
           if (st.tool === 'arrow') {
             const ang = Math.atan2(st.y2 - st.y1, st.x2 - st.x1);
             const hl = 12 + st.size * 1.5;
-            ctx.moveTo(st.x2, st.y2);
-            ctx.lineTo(st.x2 - hl * Math.cos(ang - Math.PI / 6), st.y2 - hl * Math.sin(ang - Math.PI / 6));
-            ctx.moveTo(st.x2, st.y2);
-            ctx.lineTo(st.x2 - hl * Math.cos(ang + Math.PI / 6), st.y2 - hl * Math.sin(ang + Math.PI / 6));
+            targetCtx.moveTo(st.x2, st.y2);
+            targetCtx.lineTo(st.x2 - hl * Math.cos(ang - Math.PI / 6), st.y2 - hl * Math.sin(ang - Math.PI / 6));
+            targetCtx.moveTo(st.x2, st.y2);
+            targetCtx.lineTo(st.x2 - hl * Math.cos(ang + Math.PI / 6), st.y2 - hl * Math.sin(ang + Math.PI / 6));
           }
-          ctx.stroke();
+          targetCtx.stroke();
         } else if (st.tool === 'rect') {
-          ctx.strokeRect(st.x1, st.y1, st.x2 - st.x1, st.y2 - st.y1);
+          targetCtx.strokeRect(st.x1, st.y1, st.x2 - st.x1, st.y2 - st.y1);
+        } else if (st.tool === 'ellipse') {
+          const cx = (st.x1 + st.x2) / 2, cy = (st.y1 + st.y2) / 2;
+          const rx = Math.abs(st.x2 - st.x1) / 2, ry = Math.abs(st.y2 - st.y1) / 2;
+          targetCtx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+          targetCtx.stroke();
         }
       }
-      ctx.restore();
+      targetCtx.restore();
     }
 
-    function redraw() {
+    function drawBackground() {
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
-      if (baseImage && !baseCleared) {
-        const scale = Math.min(LOGICAL_W / baseImage.width, LOGICAL_H / baseImage.height, 1);
-        const w = baseImage.width * scale, hh = baseImage.height * scale;
-        ctx.drawImage(baseImage, (LOGICAL_W - w) / 2, (LOGICAL_H - hh) / 2, w, hh);
+      ctx.clearRect(0, 0, LOGICAL_W, LOGICAL_H);
+      if (paperBg === 'white' || paperBg === 'grid') {
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+        if (paperBg === 'grid') {
+          ctx.strokeStyle = 'rgba(133, 148, 131, 0.22)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          for (let x = 24; x < LOGICAL_W; x += 24) { ctx.moveTo(x + 0.5, 0); ctx.lineTo(x + 0.5, LOGICAL_H); }
+          for (let y = 24; y < LOGICAL_H; y += 24) { ctx.moveTo(0, y + 0.5); ctx.lineTo(LOGICAL_W, y + 0.5); }
+          ctx.stroke();
+        }
+      } else if (paperBg === 'dark') {
+        ctx.fillStyle = '#1E1F21';
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
       }
-      for (const st of strokes) drawStroke(st);
-      if (activeStroke) drawStroke(activeStroke);
     }
 
-    redraw();
+    function rebuildInkCache() {
+      inkCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      inkCtx.clearRect(0, 0, LOGICAL_W, LOGICAL_H);
+      if (baseImage) {
+        const scale = Math.min(LOGICAL_W / baseImage.width, LOGICAL_H / baseImage.height);
+        const w = baseImage.width * scale, hh = baseImage.height * scale;
+        inkCtx.drawImage(baseImage, (LOGICAL_W - w) / 2, (LOGICAL_H - hh) / 2, w, hh);
+      }
+      for (const st of strokes) drawStrokeOn(inkCtx, st);
+    }
+
+    function composite() {
+      drawBackground();
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.drawImage(inkCanvas, 0, 0);
+      ctx.restore();
+      if (activeStroke) {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        if (activeStroke.tool === 'eraser') {
+          // Preview eraser against cached ink directly
+          const tmp = document.createElement('canvas');
+          tmp.width = inkCanvas.width; tmp.height = inkCanvas.height;
+          const tc = tmp.getContext('2d');
+          tc.drawImage(inkCanvas, 0, 0);
+          tc.setTransform(dpr, 0, 0, dpr, 0, 0);
+          drawStrokeOn(tc, activeStroke);
+          drawBackground();
+          ctx.save();
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.drawImage(tmp, 0, 0);
+          ctx.restore();
+        } else {
+          drawStrokeOn(ctx, activeStroke);
+        }
+      }
+    }
 
     const toolDefs = [
-      { id: 'pen', label: '钢笔' },
-      { id: 'marker', label: '马克笔' },
-      { id: 'line', label: '直线' },
-      { id: 'arrow', label: '箭头' },
-      { id: 'rect', label: '矩形' },
-      { id: 'eraser', label: '橡皮' },
+      { id: 'pen', label: '钢笔', ic: 'pen' },
+      { id: 'marker', label: '马克笔', ic: 'marker' },
+      { id: 'line', label: '直线', ic: 'lineTool' },
+      { id: 'arrow', label: '箭头', ic: 'arrowTool' },
+      { id: 'rect', label: '矩形', ic: 'rectTool' },
+      { id: 'ellipse', label: '椭圆', ic: 'ellipseTool' },
+      { id: 'eraser', label: '橡皮擦', ic: 'eraser' },
     ];
-    const colors = ['#2B2E2A', '#C85A3B', '#D08B46', '#D8B366', '#6B8068', '#5B7A8C', '#886D99'];
+    const colors = ['#2B2E2A', '#F0EFEA', '#C85A3B', '#D08B46', '#D8B366', '#6B8068', '#5B7A8C', '#886D99'];
 
     const toolBtns = toolDefs.map(t => h('button', {
       type: 'button',
       class: 'sk-tool' + (t.id === tool ? ' active' : ''),
-      text: t.label,
+      html: icon(t.ic),
+      'aria-label': t.label,
+      'data-tip': t.label,
       onclick: () => { tool = t.id; toolBtns.forEach((b, i) => b.classList.toggle('active', toolDefs[i].id === tool)); },
     }));
 
     const swatchBtns = colors.map(c => h('button', {
       type: 'button',
       class: 'sk-swatch' + (c === color ? ' active' : ''),
-      style: { background: c },
+      style: { background: c, borderColor: c === '#F0EFEA' ? 'rgba(0,0,0,0.22)' : '' },
+      'aria-label': '画笔颜色 ' + c,
       onclick: () => {
         color = c;
         if (tool === 'eraser') { tool = 'pen'; toolBtns.forEach((b, i) => b.classList.toggle('active', toolDefs[i].id === tool)); }
@@ -124,7 +187,7 @@ const EditorSketch = (function () {
       },
     }));
 
-    const sizeSel = h('select', { style: { width: '72px', height: '28px', fontSize: '12px' } },
+    const sizeSel = h('select', { style: { width: '68px', height: '28px', fontSize: '12px' }, 'aria-label': '线条粗细' },
       h('option', { value: '2', text: '细线' }),
       h('option', { value: '3.5', text: '中线' }),
       h('option', { value: '7', text: '粗线' })
@@ -132,33 +195,61 @@ const EditorSketch = (function () {
     sizeSel.value = '3.5';
     sizeSel.onchange = () => { size = Number(sizeSel.value) || 3.5; };
 
+    const bgSel = h('select', { style: { width: '74px', height: '28px', fontSize: '12px' }, 'aria-label': '画纸背景' },
+      h('option', { value: 'white', text: '白纸' }),
+      h('option', { value: 'grid', text: '方格纸' }),
+      h('option', { value: 'dark', text: '深色纸' }),
+      h('option', { value: 'transparent', text: '透明底' })
+    );
+    bgSel.value = paperBg;
+    bgSel.onchange = () => { paperBg = bgSel.value; composite(); };
+
+    let undoBtn, redoBtn;
+    const syncHistoryBtns = () => {
+      if (undoBtn) undoBtn.disabled = strokes.length === 0;
+      if (redoBtn) redoBtn.disabled = redoStrokes.length === 0;
+    };
+
     const doUndo = () => {
       if (!strokes.length) return;
       redoStrokes.push(strokes.pop());
-      redraw();
+      rebuildInkCache();
+      composite();
+      syncHistoryBtns();
     };
     const doRedo = () => {
       if (!redoStrokes.length) return;
       strokes.push(redoStrokes.pop());
-      redraw();
+      rebuildInkCache();
+      composite();
+      syncHistoryBtns();
     };
     const doClear = () => {
       strokes.push({ tool: 'clear' });
       redoStrokes.length = 0;
-      redraw();
+      rebuildInkCache();
+      composite();
+      syncHistoryBtns();
     };
 
+    undoBtn = h('button', { type: 'button', class: 'sk-tool', html: icon('undo'), 'aria-label': '撤销', 'data-tip': '撤销 (Ctrl+Z)', onclick: doUndo });
+    redoBtn = h('button', { type: 'button', class: 'sk-tool', html: icon('redo'), 'aria-label': '重做', 'data-tip': '重做 (Ctrl+Y)', onclick: doRedo });
     const bar = h('div', { class: 'sketch-bar' },
       toolBtns,
       h('span', { class: 'tb-sep' }),
       swatchBtns,
       h('span', { class: 'tb-sep' }),
       sizeSel,
+      bgSel,
       h('div', { class: 'flex1' }),
-      h('button', { type: 'button', class: 'sk-tool', text: '撤销', onclick: doUndo }),
-      h('button', { type: 'button', class: 'sk-tool', text: '重做', onclick: doRedo }),
-      h('button', { type: 'button', class: 'sk-tool', text: '清空', onclick: doClear })
+      undoBtn,
+      redoBtn,
+      h('button', { type: 'button', class: 'sk-tool', html: icon('trash'), 'aria-label': '清空画布', 'data-tip': '清空画布', onclick: doClear })
     );
+
+    rebuildInkCache();
+    composite();
+    syncHistoryBtns();
 
     const pt = (ev) => {
       const r = canvas.getBoundingClientRect();
@@ -166,6 +257,8 @@ const EditorSketch = (function () {
     };
 
     canvas.addEventListener('pointerdown', (ev) => {
+      if (!ev.isPrimary) return;
+      if (ev.pointerType === 'mouse' && ev.button !== 0) return;
       ev.preventDefault();
       canvas.setPointerCapture(ev.pointerId);
       const p = pt(ev);
@@ -174,27 +267,26 @@ const EditorSketch = (function () {
       } else {
         activeStroke = { tool, color, size, x1: p.x, y1: p.y, x2: p.x, y2: p.y };
       }
-      redraw();
+      composite();
     });
 
     canvas.addEventListener('pointermove', (ev) => {
-      if (!activeStroke) return;
+      if (!activeStroke || !ev.isPrimary) return;
       const p = pt(ev);
-      if (activeStroke.points) {
-        activeStroke.points.push(p);
-      } else {
-        activeStroke.x2 = p.x;
-        activeStroke.y2 = p.y;
-      }
-      redraw();
+      if (activeStroke.points) activeStroke.points.push(p);
+      else { activeStroke.x2 = p.x; activeStroke.y2 = p.y; }
+      composite();
     });
 
     const endStroke = () => {
       if (!activeStroke) return;
       strokes.push(activeStroke);
+      inkCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      drawStrokeOn(inkCtx, activeStroke);
       activeStroke = null;
       redoStrokes.length = 0;
-      redraw();
+      composite();
+      syncHistoryBtns();
     };
     canvas.addEventListener('pointerup', endStroke);
     canvas.addEventListener('pointercancel', endStroke);
@@ -215,6 +307,10 @@ const EditorSketch = (function () {
         title: targetImg ? '编辑手绘涂鸦' : '新建手绘涂鸦',
         body,
         dismissable: false,
+        beforeClose: async () => {
+          if (!strokes.length) return true;
+          return UI.confirm('放弃未保存的涂鸦？', '关闭后当前绘制的笔画将会丢失。', '放弃', true);
+        },
         buttons: [
           { label: '取消', value: false },
           { label: targetImg ? '更新涂鸦' : '插入备忘录', primary: true, value: true },
@@ -228,9 +324,13 @@ const EditorSketch = (function () {
     const dataUrl = canvas.toDataURL('image/png');
     const b64 = dataUrl.split(',')[1];
     if (!owner || owner !== hooks.getCurrentNote() || hooks.isReadOnly()) return;
-    const saved = await Bridge.call('saveMedia', { ext: 'png', base64: b64, sketch: true, privateMedia: Store.isFolderProtected(owner.folderId) });
-    if (owner !== hooks.getCurrentNote() || hooks.isReadOnly() || !saved) return;
-    hooks.onSaved(targetImg, saved);
+    try {
+      const saved = await Bridge.call('saveMedia', { ext: 'png', base64: b64, sketch: true, privateMedia: Store.isFolderProtected(owner.folderId) });
+      if (owner !== hooks.getCurrentNote() || hooks.isReadOnly() || !saved) return;
+      hooks.onSaved(targetImg, saved);
+    } catch (e) {
+      UI.toast('保存涂鸦失败：' + (e && e.message ? e.message : '写入错误'), { type: 'error' });
+    }
   }
 
   return { open };

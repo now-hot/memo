@@ -474,7 +474,9 @@
   function toggleHighlight() {
     if (!editable) return;
     ensureSelectionInEd();
-    RichCore.toggleHighlight(ed, 'orange', stickyHooks);
+    const sel = window.getSelection();
+    const mk = sel && sel.rangeCount ? RichCore.closestInRoot(ed, sel.anchorNode, 'mark') : null;
+    RichCore.toggleHighlight(ed, mk ? 'none' : 'orange', stickyHooks);
   }
 
   function toggleList(kind) {
@@ -560,7 +562,7 @@
           h('span', { class: 'st-di-dot', style: { background: col.swatch } }),
           h('div', { class: 'st-di-body' },
             h('div', { class: 'st-di-title', text: n.title || '新备忘录' }),
-            h('div', { class: 'st-di-prev', text: n.preview || '无附加文本' })
+            h('div', { class: 'st-di-prev', text: (n.folderName ? '[' + n.folderName + '] ' : '') + (n.preview || '无附加文本') })
           ),
           n.todoTotal > 0 ? h('span', { class: 'st-di-badge', text: n.todoDone + '/' + n.todoTotal }) : null,
           canUnpin ? h('button', {
@@ -588,10 +590,12 @@
 
   function openColorPopover() {
     post({ type: 'activate' });
-    const pop = h('div', { class: 'st-color-pop' });
+    const pop = h('div', { class: 'st-color-pop', role: 'radiogroup', 'aria-label': '选择便签颜色' });
     for (const c of COLORS) {
       pop.appendChild(h('button', {
         type: 'button',
+        role: 'radio',
+        'aria-checked': String(c.id === currentColor),
         class: 'st-swatch' + (c.id === 'auto' ? ' is-auto' : '') + (c.id === currentColor ? ' active' : ''),
         style: c.id === 'auto' ? null : { background: c.swatch },
         'aria-label': c.name,
@@ -603,14 +607,30 @@
         },
       }));
     }
-    UI.popover(pop, colorBtn, { cls: 'st-color-menu', alignRight: true });
+    pop.addEventListener('keydown', e => {
+      const btns = Array.from(pop.children);
+      const idx = btns.indexOf(document.activeElement);
+      if (idx < 0) return;
+      if (e.key === 'ArrowRight') { e.preventDefault(); btns[(idx + 1) % btns.length].focus(); }
+      else if (e.key === 'ArrowLeft') { e.preventDefault(); btns[(idx - 1 + btns.length) % btns.length].focus(); }
+    });
+    const menu = UI.popover(pop, colorBtn, { cls: 'st-color-menu', alignRight: true, allowFocus: true });
+    if (menu) {
+      const act = pop.querySelector('.st-swatch.active') || pop.firstElementChild;
+      if (act && document.activeElement === colorBtn && colorBtn.matches(':focus-visible')) act.focus();
+    }
   }
 
-  function requestPasteImage(file) {
+  function requestPasteImage(file, dropRange) {
     if (!editable || !file) return;
     if (file.size > 12 * 1024 * 1024) { UI.toast('图片超过 12 MB 限制'); return; }
+    const noteId = currentNoteId;
+    const sel = window.getSelection();
+    const range = dropRange || (sel.rangeCount && sel.getRangeAt(0).cloneRange());
+    if (!range || !ed.contains(range.commonAncestorContainer)) return;
     const reader = new FileReader();
     reader.onload = () => {
+      if (!editable || noteId !== currentNoteId) return;
       const dataUrl = String(reader.result || '');
       const comma = dataUrl.indexOf(',');
       if (comma < 0) return;
@@ -618,11 +638,17 @@
       const mime = (file.type || 'image/png').toLowerCase();
       const ext = mime === 'image/jpeg' ? 'jpg' : mime === 'image/webp' ? 'webp' : mime === 'image/gif' ? 'gif' : 'png';
       const reqId = 'stimg_' + (imgReqSeq++);
-      const timer = setTimeout(() => pendingImageSaves.delete(reqId), 15000);
-      pendingImageSaves.set(reqId, { timer });
+      const timer = setTimeout(() => {
+        pendingImageSaves.delete(reqId);
+        if (statusEl.textContent === '正在插入图片…') {
+          statusEl.classList.add('error');
+          statusEl.textContent = '插入图片超时';
+        }
+      }, 15000);
+      pendingImageSaves.set(reqId, { timer, noteId, range });
       statusEl.classList.remove('fade', 'error');
       statusEl.textContent = '正在插入图片…';
-      post({ type: 'pasteImage', reqId, noteId: currentNoteId, base64, ext });
+      post({ type: 'pasteImage', reqId, noteId, base64, ext });
     };
     reader.readAsDataURL(file);
   }
@@ -630,16 +656,18 @@
   function onImageSaved(m) {
     const reqId = String(m.reqId || '');
     const entry = pendingImageSaves.get(reqId);
-    if (entry) {
-      clearTimeout(entry.timer);
-      pendingImageSaves.delete(reqId);
-    }
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    pendingImageSaves.delete(reqId);
+    if (!editable || entry.noteId !== currentNoteId || !ed.contains(entry.range.commonAncestorContainer)) return;
     if (m.error || !m.url) {
       UI.toast(m.error || '图片插入失败');
       return;
     }
-    if (!editable) return;
-    ensureSelectionInEd();
+    ed.focus();
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(entry.range);
     const imgHtml = '<img src="' + esc(m.url) + '"' + (m.fileName ? ' data-file="' + esc(m.fileName) + '"' : '') + '>';
     document.execCommand('insertHTML', false, imgHtml);
     hydrateBody();
@@ -670,6 +698,9 @@
 
   /* ---------------- 事件绑定 ---------------- */
   function bindEvents() {
+    let pastePlainNext = false;
+    const redoBtn = tools.querySelector('button[data-action="redo"]');
+    if (redoBtn) redoBtn.innerHTML = icon('redo');
     for (const btn of tools.querySelectorAll('button[data-action]')) {
       btn.addEventListener('mousedown', e => e.preventDefault());
       btn.addEventListener('click', () => {
@@ -680,6 +711,7 @@
         else if (act === 'dash') toggleList('dash');
         else if (act === 'checklist') toggleList('checklist');
         else if (act === 'undo') undo();
+        else if (act === 'redo') redo();
       });
     }
 
@@ -694,11 +726,14 @@
 
     ed.addEventListener('mousedown', e => {
       const li = e.target.closest && e.target.closest('ul.checklist > li');
-      if (editable && li && e.clientX - li.getBoundingClientRect().left <= 26) {
-        e.preventDefault();
-        RichCore.toggleChecklistItem(li, autoSortChecklist);
-        sendCurrentHtml(false, null, true);
-        return;
+      if (editable && li) {
+        const rect = li.getBoundingClientRect();
+        if (e.clientX - rect.left <= 26 && e.clientY - rect.top <= 28) {
+          e.preventDefault();
+          RichCore.toggleChecklistItem(li, autoSortChecklist);
+          sendCurrentHtml(false, null, true);
+          return;
+        }
       }
       if (editable && e.target === ed) {
         const last = ed.lastElementChild;
@@ -766,17 +801,19 @@
         }
         if (e.shiftKey) {
           const uk = e.key.toUpperCase();
+          if (uk === 'V') { pastePlainNext = true; setTimeout(() => { pastePlainNext = false; }, 120); return; }
           if (uk === 'T') { e.preventDefault(); toggleHeading(); return; }
           if (uk === 'L') { e.preventDefault(); toggleList('checklist'); return; }
           if (uk === '7' || e.code === 'Digit7') { e.preventDefault(); toggleList('bullet'); return; }
           if (uk === '8' || e.code === 'Digit8') { e.preventDefault(); toggleList('dash'); return; }
           if (uk === '9' || e.code === 'Digit9') { e.preventDefault(); toggleList('ol'); return; }
           if (uk === 'E') { e.preventDefault(); toggleHighlight(); return; }
-          if (uk === 'X') { e.preventDefault(); toggleInlineCmd('strikeThrough'); return; }
+          if (uk === 'S' || uk === 'X') { e.preventDefault(); toggleInlineCmd('strikeThrough'); return; }
         } else {
           if (k === 'b') { e.preventDefault(); toggleBold(); return; }
           if (k === 'i') { e.preventDefault(); toggleInlineCmd('italic'); return; }
           if (k === 'u') { e.preventDefault(); toggleInlineCmd('underline'); return; }
+          if (k === 'n') { e.preventDefault(); newBtn.click(); return; }
         }
       }
 
@@ -857,7 +894,9 @@
         if (file) requestPasteImage(file);
         return;
       }
-      const html = cd.getData('text/html');
+      const plainOnly = pastePlainNext;
+      pastePlainNext = false;
+      const html = !plainOnly ? cd.getData('text/html') : '';
       if (html) {
         e.preventDefault();
         document.execCommand('insertHTML', false, sanitizeHtml(html));
@@ -872,7 +911,25 @@
       }
     });
 
-    ed.addEventListener('drop', e => e.preventDefault());
+    ed.addEventListener('dragover', e => {
+      if (editable && e.dataTransfer && e.dataTransfer.types && e.dataTransfer.types.includes('Files')) {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'copy';
+      }
+    });
+    ed.addEventListener('drop', e => {
+      e.preventDefault();
+      if (!editable || !e.dataTransfer || !e.dataTransfer.files) return;
+      const imgFile = Array.from(e.dataTransfer.files).find(f => /^image\//i.test(f.type));
+      if (!imgFile) return;
+      let range = document.caretRangeFromPoint(e.clientX, e.clientY);
+      if (!range || !ed.contains(range.startContainer)) {
+        range = document.createRange();
+        range.selectNodeContents(ed);
+        range.collapse(false);
+      }
+      requestPasteImage(imgFile, range);
+    });
     ed.addEventListener('blur', () => flushPendingEdit());
     ed.addEventListener('compositionstart', () => { composing = true; });
     ed.addEventListener('compositionend', () => {
@@ -918,7 +975,18 @@
     }
     drawerQuery.addEventListener('keydown', e => {
       if (e.isComposing) return;
-      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); openDrawer(false); return; }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (drawerQuery.value) {
+          drawerQuery.value = '';
+          if (drawerClearBtn) drawerClearBtn.hidden = true;
+          renderDrawerList();
+        } else {
+          openDrawer(false);
+        }
+        return;
+      }
       if (e.key === 'ArrowDown' && drawerItems.length) {
         e.preventDefault();
         drawerFocusIdx = (drawerFocusIdx + 1) % drawerItems.length;
@@ -974,6 +1042,8 @@
       post({ type: 'resizeEnd' });
     });
     window.addEventListener('blur', () => flushPendingEdit());
+    window.addEventListener('pagehide', () => flushPendingEdit());
+    document.addEventListener('visibilitychange', () => { if (document.hidden) flushPendingEdit(); });
 
     document.addEventListener('keydown', e => {
       if (e.key === 'Tab') openingFocusUntil = 0;
@@ -993,7 +1063,45 @@
       if (editable && drawer.hidden) ed.focus({ preventScroll: true });
       else switcherBtn.blur();
     });
-    document.addEventListener('contextmenu', e => { if (!ed.contains(e.target)) e.preventDefault(); });
+    document.addEventListener('contextmenu', e => {
+      e.preventDefault();
+      if (e.target && e.target.tagName === 'IMG' && ed.contains(e.target)) {
+        const img = e.target;
+        UI.menu([
+          { label: '大图预览', icon: 'image', action: () => {
+            if (typeof MediaViewer !== 'undefined') {
+              const imgs = Array.from(ed.querySelectorAll('img'));
+              const items = imgs.map(im => ({ url: im.getAttribute('src') || im.src, fileName: im.getAttribute('data-file') || '', name: im.getAttribute('alt') || '图片' }));
+              MediaViewer.openImage(items, Math.max(0, imgs.indexOf(img)), { compact: true });
+            }
+          } },
+          { label: '复制图片', icon: 'copy', action: () => { if (typeof MediaViewer !== 'undefined') MediaViewer.copyImageToClipboard(img); } },
+          editable ? { sep: true } : null,
+          editable ? { label: '删除图片', icon: 'trash', danger: true, action: () => { img.remove(); sendCurrentHtml(false, null, true); } } : null,
+        ], e.clientX, e.clientY);
+        return;
+      }
+      if (ed.contains(e.target)) {
+        const sel = window.getSelection();
+        const hasSel = !!(sel && !sel.isCollapsed && ed.contains(sel.anchorNode));
+        UI.menu([
+          editable ? { label: '剪切', icon: 'scissors', shortcut: 'Ctrl+X', disabled: !hasSel, action: () => { ed.focus(); document.execCommand('cut'); } } : null,
+          { label: '复制', icon: 'copy', shortcut: 'Ctrl+C', disabled: !hasSel, action: () => { ed.focus(); document.execCommand('copy'); } },
+          editable ? { label: '粘贴', icon: 'clipboard', shortcut: 'Ctrl+V', action: async () => {
+            ed.focus();
+            try { const t = await navigator.clipboard.readText(); if (t) document.execCommand('insertText', false, t); }
+            catch (err) { document.execCommand('paste'); }
+          } } : null,
+          editable ? { label: '粘贴为纯文本', icon: 'plainText', shortcut: 'Ctrl+Shift+V', action: async () => {
+            ed.focus();
+            try { const t = await navigator.clipboard.readText(); if (t) document.execCommand('insertText', false, t); }
+            catch (err) { UI.toast('请使用 Ctrl+Shift+V'); }
+          } } : null,
+          { sep: true },
+          { label: '全选', shortcut: 'Ctrl+A', action: () => { ed.focus(); document.execCommand('selectAll'); } },
+        ], e.clientX, e.clientY);
+      }
+    });
   }
 
   if (host) {

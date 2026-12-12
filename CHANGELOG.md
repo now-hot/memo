@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.0.14] - 2026-12-12
+
+### Repository
+- Moved the project to `now-hot/memo`. In-app update checks and downloads, plus README links, now point to the new repository.
+
+### Editor
+- Find & replace: case / whole-word / regex options, F3 / Shift+F3, matches across inline formatting; nested lists and line breaks are no longer searched twice or matched across.
+- Section folding with stable section ids and Ctrl+Alt+[ / ]; folding now works while the caret is inside the section.
+- Math in lists and tables with full-width operators; results that use variables from earlier items or cells no longer turn into `?`.
+- Nested checklists, hashtag highlighting and click-to-filter, link dialog that edits existing links, plain-text paste (Ctrl+Shift+V), and sketch eraser, ellipse tool and paper options.
+- Fixed an editor freeze when changing or removing a highlight that contained bold, italic or link text.
+- Pasting or importing content with a malformed section link no longer fails.
+- Tags such as `#2024`, `#cafe`, `#B2B` and `#B2C` are kept, while common color codes such as `#fff` and `#1a2b3c` are ignored.
+- Zero-width regex matches no longer freeze search on supplementary Unicode characters. Pressing Enter on an empty checklist parent preserves its children.
+
+### Windows host
+- Quick note window is resizable, remembers its position, and adds Ctrl+S and Ctrl+Shift+Enter. Saves that take longer than 10 s no longer leave saved text behind (which could create duplicate notes).
+- Exiting with a quick-note draft asks only once, and forced or installer exits are no longer blocked by the prompt.
+- Tray menu colors follow the accent color; desktop notes can be resized from the top edge; failed saves show a toast with Retry.
+- Dropped images respect the drop location on sticky notes. A delayed image response cannot insert into a different note, and out-of-order quick-note replies no longer roll back the exit sequence.
+
 ## [0.0.13] - 2026-12-08
 
 ### Image Lightbox & Floating Image Bar

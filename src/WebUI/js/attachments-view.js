@@ -126,6 +126,17 @@ const AttachmentsView = (function () {
             if (e.target.closest('button')) return;
             openQuickLook();
           },
+          oncontextmenu: (e) => {
+            e.preventDefault();
+            UI.menu([
+              { label: info.previewable ? '快速预览' : '查看详情', icon: 'doc', action: openQuickLook },
+              { label: '用系统默认程序打开', icon: 'share', action: () => { if (typeof MediaViewer !== 'undefined') MediaViewer.openMediaFile(a.fileName, a.name, docUrl); } },
+              { label: '另存为…', icon: 'download', action: () => { if (typeof MediaViewer !== 'undefined') MediaViewer.saveMediaAs(docItem); } },
+              (Bridge.isWV2 && a.fileName) ? { label: '在文件夹中显示', icon: 'folder', action: () => { if (typeof MediaViewer !== 'undefined') MediaViewer.revealMediaFile(a.fileName, a.name); } } : null,
+              { sep: true },
+              { label: '跳转到所在备忘录（' + a.noteTitle + '）', icon: 'note', action: () => ctx.openNoteById(a.noteId) },
+            ], e.clientX, e.clientY);
+          },
         },
           h('div', { class: 'att-badge ' + info.badgeClass, text: (a.ext || 'FILE').slice(0, 4) }),
           h('div', { class: 'att-info' },
@@ -133,25 +144,41 @@ const AttachmentsView = (function () {
             h('div', { class: 'att-sub', text: info.label + ' · 来自：' + a.noteTitle + (a.size ? ' · ' + fmtBytes(a.size) : '') })
           ),
           h('div', { class: 'att-actions' },
-            info.previewable ? h('button', { class: 'pill-btn', text: '预览', onclick: (e) => { e.stopPropagation(); openQuickLook(); } }) : null,
-            h('button', { class: 'pill-btn', text: '打开', onclick: (e) => { e.stopPropagation(); if (typeof MediaViewer !== 'undefined') MediaViewer.openMediaFile(a.fileName, a.name, docUrl); } }),
+            info.previewable ? h('button', { type: 'button', class: 'tb-btn small', html: icon('eye'), 'aria-label': '快速预览', 'data-tip': '快速预览', onclick: (e) => { e.stopPropagation(); openQuickLook(); } }) : null,
+            h('button', { type: 'button', class: 'tb-btn small', html: icon('external'), 'aria-label': '用系统程序打开', 'data-tip': '用系统程序打开', onclick: (e) => { e.stopPropagation(); if (typeof MediaViewer !== 'undefined') MediaViewer.openMediaFile(a.fileName, a.name, docUrl); } }),
             h('button', {
-              class: 'tb-btn small', html: icon('download'), 'data-tip': '另存为…',
+              type: 'button', class: 'tb-btn small', html: icon('download'), 'aria-label': '另存为', 'data-tip': '另存为…',
               onclick: (e) => { e.stopPropagation(); if (typeof MediaViewer !== 'undefined') MediaViewer.saveMediaAs(docItem); },
             }),
-            h('button', { class: 'pill-btn', text: '查看备忘录', onclick: (e) => { e.stopPropagation(); ctx.openNoteById(a.noteId); } })
+            h('button', { type: 'button', class: 'tb-btn small', html: icon('note'), 'aria-label': '查看所在备忘录', 'data-tip': '查看所在备忘录', onclick: (e) => { e.stopPropagation(); ctx.openNoteById(a.noteId); } })
           )
         );
       }
-      return h('div', { class: 'att-row-card' },
+      const copyLink = async () => {
+        try { await navigator.clipboard.writeText(a.url); UI.toast('已复制链接'); }
+        catch (err) { UI.toast('复制失败'); }
+      };
+      return h('div', {
+        class: 'att-row-card',
+        oncontextmenu: (e) => {
+          e.preventDefault();
+          UI.menu([
+            { label: '访问网页', icon: 'globe', action: () => Bridge.call('openExternal', { url: a.url }) },
+            { label: '复制链接', icon: 'copy', action: copyLink },
+            { sep: true },
+            { label: '跳转到所在备忘录（' + a.noteTitle + '）', icon: 'note', action: () => ctx.openNoteById(a.noteId) },
+          ], e.clientX, e.clientY);
+        },
+      },
         h('div', { class: 'lc-icon', html: icon('globe') }),
         h('div', { class: 'att-info' },
           h('div', { class: 'att-name', text: a.name }),
           h('div', { class: 'att-sub', text: a.url + ' · 来自：' + a.noteTitle })
         ),
         h('div', { class: 'att-actions' },
-          h('button', { class: 'pill-btn', text: '访问网页', onclick: () => Bridge.call('openExternal', { url: a.url }) }),
-          h('button', { class: 'pill-btn', text: '查看备忘录', onclick: () => ctx.openNoteById(a.noteId) })
+          h('button', { type: 'button', class: 'tb-btn small', html: icon('copy'), 'aria-label': '复制链接', 'data-tip': '复制链接', onclick: copyLink }),
+          h('button', { type: 'button', class: 'tb-btn small', html: icon('external'), 'aria-label': '访问网页', 'data-tip': '在浏览器中打开', onclick: () => Bridge.call('openExternal', { url: a.url }) }),
+          h('button', { type: 'button', class: 'tb-btn small', html: icon('note'), 'aria-label': '查看所在备忘录', 'data-tip': '查看所在备忘录', onclick: () => ctx.openNoteById(a.noteId) })
         )
       );
     }
@@ -160,7 +187,21 @@ const AttachmentsView = (function () {
       disconnectObserver();
       const box = $('#att-body');
       box.innerHTML = '';
-      const all = Store.allAttachments();
+      const all = Store.allAttachments().slice().sort((a, b) => {
+        const na = Store.getNote(a.noteId), nb = Store.getNote(b.noteId);
+        return ((nb && nb.modified) || 0) - ((na && na.modified) || 0);
+      });
+      const counts = { media: 0, docs: 0, links: 0 };
+      all.forEach(a => {
+        if (a.kind === 'image' || a.kind === 'sketch') counts.media++;
+        else if (a.kind === 'pdf' || a.kind === 'file') counts.docs++;
+        else if (a.kind === 'link') counts.links++;
+      });
+      const tabLabels = { media: '照片与涂鸦', docs: 'PDF 与文件', links: '网页链接' };
+      $$('#att-tabs button').forEach(b => {
+        const k = b.getAttribute('data-tab');
+        if (tabLabels[k]) b.textContent = tabLabels[k] + (counts[k] ? ' (' + counts[k] + ')' : '');
+      });
       const q = attQuery.trim().toLowerCase();
 
       const filtered = all.filter(a => {

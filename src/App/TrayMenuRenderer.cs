@@ -77,9 +77,39 @@ namespace MemoV2
             }
         }
 
+        void ResolveAccentPalette(out Color hoverLight, out Color pressLight, out Color hoverDark, out Color pressDark, out Color iconLight, out Color iconDark)
+        {
+            switch (accentName)
+            {
+                case "sand":
+                    hoverLight = Color.FromArgb(245, 236, 208); pressLight = Color.FromArgb(236, 222, 182);
+                    hoverDark = Color.FromArgb(62, 55, 38); pressDark = Color.FromArgb(74, 65, 44);
+                    iconLight = Color.FromArgb(148, 110, 38); iconDark = Color.FromArgb(229, 194, 125);
+                    return;
+                case "terracotta":
+                    hoverLight = Color.FromArgb(246, 228, 222); pressLight = Color.FromArgb(238, 212, 203);
+                    hoverDark = Color.FromArgb(64, 42, 37); pressDark = Color.FromArgb(78, 48, 42);
+                    iconLight = Color.FromArgb(174, 76, 50); iconDark = Color.FromArgb(223, 122, 94);
+                    return;
+                case "slate":
+                    hoverLight = Color.FromArgb(224, 232, 238); pressLight = Color.FromArgb(210, 222, 230);
+                    hoverDark = Color.FromArgb(44, 54, 62); pressDark = Color.FromArgb(54, 66, 76);
+                    iconLight = Color.FromArgb(82, 112, 132); iconDark = Color.FromArgb(142, 178, 199);
+                    return;
+                default:
+                    hoverLight = Color.FromArgb(226, 232, 223); pressLight = Color.FromArgb(215, 223, 212);
+                    hoverDark = Color.FromArgb(49, 57, 48); pressDark = Color.FromArgb(58, 68, 56);
+                    iconLight = Color.FromArgb(88, 104, 86); iconDark = Color.FromArgb(169, 188, 166);
+                    return;
+            }
+        }
+
         protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
         {
+            if (!e.Item.Enabled) return;
             if (!e.Item.Selected && !e.Item.Pressed) return;
+            Color hoverLight, pressLight, hoverDark, pressDark, iconLight, iconDark;
+            ResolveAccentPalette(out hoverLight, out pressLight, out hoverDark, out pressDark, out iconLight, out iconDark);
             Color edge = Color.Empty, fill;
             bool pressed = e.Item.Pressed;
             if (SystemInformation.HighContrast) fill = SystemColors.Highlight;
@@ -93,7 +123,7 @@ namespace MemoV2
                 else if (e.Item.Name == "exit")
                     fill = pressed ? Color.FromArgb(76, 46, 39) : Color.FromArgb(62, 40, 35);
                 else
-                    fill = pressed ? Color.FromArgb(58, 68, 56) : Color.FromArgb(49, 57, 48);
+                    fill = pressed ? pressDark : hoverDark;
             }
             else if (e.Item.Name == "quick")
             {
@@ -101,7 +131,7 @@ namespace MemoV2
                 edge = Color.FromArgb(219, 182, 110);
             }
             else if (e.Item.Name == "exit") fill = pressed ? Color.FromArgb(240, 212, 203) : Color.FromArgb(247, 228, 221);
-            else fill = pressed ? Color.FromArgb(215, 223, 212) : Color.FromArgb(226, 232, 223);
+            else fill = pressed ? pressLight : hoverLight;
 
             Graphics g = e.Graphics;
             float s = g.DpiX / 96f;
@@ -166,11 +196,13 @@ namespace MemoV2
             ToolStripMenuItem item = (ToolStripMenuItem)e.Item;
             Graphics g = e.Graphics;
             float s = g.DpiX / 96f;
-            bool selected = item.Selected || item.Pressed;
+            bool selected = item.Enabled && (item.Selected || item.Pressed);
             bool contrast = SystemInformation.HighContrast;
-            Color systemInk = selected ? SystemColors.HighlightText : SystemColors.MenuText;
-            Color ink = contrast ? systemInk : (dark ? Color.FromArgb(239, 236, 226) : Color.FromArgb(43, 46, 42));
-            Color icon = contrast ? systemInk : (dark ? Color.FromArgb(169, 188, 166) : Color.FromArgb(88, 104, 86));
+            Color hoverLight, pressLight, hoverDark, pressDark, iconLight, iconDark;
+            ResolveAccentPalette(out hoverLight, out pressLight, out hoverDark, out pressDark, out iconLight, out iconDark);
+            Color systemInk = !item.Enabled ? SystemColors.GrayText : (selected ? SystemColors.HighlightText : SystemColors.MenuText);
+            Color ink = contrast ? systemInk : (!item.Enabled ? (dark ? Color.FromArgb(116, 120, 114) : Color.FromArgb(156, 160, 154)) : (dark ? Color.FromArgb(239, 236, 226) : Color.FromArgb(43, 46, 42)));
+            Color icon = contrast ? systemInk : (!item.Enabled ? ink : (dark ? iconDark : iconLight));
             if (!contrast && item.Name == "quick") icon = dark ? Color.FromArgb(229, 194, 125) : Color.FromArgb(150, 108, 34);
             if (!contrast && item.Name == "exit")
             {

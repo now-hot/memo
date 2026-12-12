@@ -72,6 +72,7 @@ namespace MemoV2
         string themeStyle = "pure-white";
         string themeAccent = "sage";
         bool allowRealExit = false;
+        bool draftExitConfirmed = false;
         bool hotkeyRegistered = false;
         string activeHotkeySpec = "ctrl+alt+n";
 
@@ -129,10 +130,16 @@ namespace MemoV2
                     ? System.Globalization.CultureInfo.InvariantCulture.TextInfo.ToTitleCase(activeHotkeySpec)
                     : "";
                 int width = Scale(224);
-                int labelWidth = TextRenderer.MeasureText(miQuick.Text, trayMenu.Font).Width;
-                if (hotkeyRegistered)
-                    width = Math.Max(width, labelWidth + TextRenderer.MeasureText(miQuick.ShortcutKeyDisplayString, trayMenu.Font).Width + Scale(86));
-                width = Math.Max(width, labelWidth + Scale(54));
+                foreach (ToolStripItem item in trayMenu.Items)
+                {
+                    if (item is ToolStripSeparator) continue;
+                    int lw = TextRenderer.MeasureText(item.Text, trayMenu.Font).Width;
+                    ToolStripMenuItem mi = item as ToolStripMenuItem;
+                    if (mi != null && !string.IsNullOrEmpty(mi.ShortcutKeyDisplayString))
+                        width = Math.Max(width, lw + TextRenderer.MeasureText(mi.ShortcutKeyDisplayString, trayMenu.Font).Width + Scale(86));
+                    else
+                        width = Math.Max(width, lw + Scale(62));
+                }
                 int rowHeight = Math.Max(Scale(34), trayMenu.Font.Height + Scale(10));
                 int height = trayMenu.Padding.Vertical;
                 foreach (ToolStripItem item in trayMenu.Items)
@@ -179,13 +186,18 @@ namespace MemoV2
             }
             if (m.Msg == Program.WM_GRACEFUL_EXIT)
             {
+                draftExitConfirmed = true;
                 ExitApplication();
                 return;
             }
             if (m.Msg == WM_DPICHANGED)
             {
                 int newDpi = (int)(m.WParam.ToInt64() & 0xFFFF);
-                if (newDpi >= 96) this.dpiScale = newDpi / 96f;
+                if (newDpi >= 96)
+                {
+                    this.dpiScale = newDpi / 96f;
+                    this.MinimumSize = new Size(Scale(800), Scale(500));
+                }
             }
             base.WndProc(ref m);
         }
@@ -208,6 +220,12 @@ namespace MemoV2
             closeSaveTimeout.Stop();
             if (!awaitingCloseSave) return;
             awaitingCloseSave = false;
+            if (Environment.HasShutdownStarted)
+            {
+                closeSaveComplete = true;
+                ExitApplication();
+                return;
+            }
             DialogResult res = MessageBox.Show(
                 "保存笔记超时，渲染进程可能已无响应。\r\n选择「是」强制退出，选择「否」返回应用重试。",
                 Program.AppTitle,
@@ -221,6 +239,7 @@ namespace MemoV2
             else
             {
                 allowRealExit = false;
+                draftExitConfirmed = false;
                 RestoreMainWindow();
             }
         }
@@ -420,6 +439,7 @@ namespace MemoV2
                 e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
             {
                 uiReady = false;
+                if (quickForm != null && !quickForm.IsDisposed) quickForm.FinishSave(false);
                 if (awaitingCloseSave)
                 {
                     closeSaveTimeout.Stop();
@@ -737,7 +757,7 @@ namespace MemoV2
                         closeSaveComplete = p.ContainsKey("ok") && Convert.ToBoolean(p["ok"]) &&
                             p.ContainsKey("sequence") && Convert.ToInt32(p["sequence"]) == quickNoteSequence;
                         if (closeSaveComplete) BeginInvoke(new Action(ExitApplication));
-                        else { allowRealExit = false; RestoreMainWindow(); }
+                        else { allowRealExit = false; draftExitConfirmed = false; RestoreMainWindow(); }
                     }
                     return null;
                 }
@@ -1255,6 +1275,22 @@ namespace MemoV2
                 e.Cancel = true;
                 this.Hide();
                 return;
+            }
+            if (e.CloseReason == CloseReason.UserClosing && !updateStarted && !draftExitConfirmed && !closeSaveComplete && quickForm != null && !quickForm.IsDisposed && quickForm.HasDraft)
+            {
+                DialogResult keep = MessageBox.Show(
+                    "「快速备忘录」中还有未保存的草稿，退出后将会丢失。\r\n选择「是」返回查看草稿，选择「否」放弃草稿并退出。",
+                    Program.AppTitle,
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning);
+                if (keep == DialogResult.Yes)
+                {
+                    e.Cancel = true;
+                    allowRealExit = false;
+                    quickForm.PopupAtCorner();
+                    return;
+                }
+                draftExitConfirmed = true;
             }
             if (uiReady && (e.CloseReason == CloseReason.UserClosing || e.CloseReason == CloseReason.WindowsShutDown) && !updateStarted && !closeSaveComplete)
             {

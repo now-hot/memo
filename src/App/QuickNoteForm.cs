@@ -15,18 +15,34 @@ namespace MemoV2
         static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
         readonly TextBox txtBox;
+        readonly Label placeholder;
         readonly Panel accentBar;
         readonly Panel bottomBar;
         readonly Label tip;
         readonly Button btnOpenMain;
         readonly Button btnSave;
         readonly Action<string, bool> onSave;
-        readonly float s;
+        readonly Timer saveGuardTimer = new Timer { Interval = 10000 };
+        float s;
         bool dark;
+        bool hasCustomLocation;
+        bool positioning;
         string styleName = "pure-white";
         string accentName = "sage";
 
-        public bool HasDraft { get { return !string.IsNullOrWhiteSpace(txtBox.Text); } }
+        const int WM_DPICHANGED = 0x02E0;
+        const int WM_SETTINGCHANGE = 0x001A;
+
+        string pendingContent = null;
+        // 正在保存中的内容不算未保存草稿；保存期间又改动过的内容仍算草稿。
+        public bool HasDraft
+        {
+            get
+            {
+                if (string.IsNullOrWhiteSpace(txtBox.Text)) return false;
+                return pendingContent == null || txtBox.Text.Trim() != pendingContent;
+            }
+        }
 
         int S(int v) { return (int)Math.Round(v * s); }
 
@@ -35,12 +51,14 @@ namespace MemoV2
             this.s = dpiScale;
             this.onSave = onSave;
 
+            AutoScaleMode = AutoScaleMode.None;
             Text = "快速备忘录";
-            FormBorderStyle = FormBorderStyle.FixedToolWindow;
+            FormBorderStyle = FormBorderStyle.SizableToolWindow;
             TopMost = true;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
-            ClientSize = new Size(S(360), S(245));
+            MinimumSize = new Size(S(310), S(200));
+            ClientSize = new Size(S(380), S(250));
             BackColor = Color.FromArgb(248, 245, 235);
             Font = new Font("Microsoft YaHei UI", 10f);
             KeyPreview = true;
@@ -66,9 +84,9 @@ namespace MemoV2
                 Text = "Ctrl+Enter 保存 · Esc 隐藏",
                 ForeColor = Color.FromArgb(108, 112, 104),
                 Font = new Font("Microsoft YaHei UI", 8.5f),
-                Dock = DockStyle.Left,
+                Dock = DockStyle.Fill,
                 AutoSize = false,
-                Width = S(175),
+                AutoEllipsis = true,
                 TextAlign = ContentAlignment.MiddleLeft
             };
 
@@ -122,27 +140,61 @@ namespace MemoV2
                 BackColor = Color.FromArgb(248, 245, 235),
                 ForeColor = Color.FromArgb(43, 46, 42),
                 Font = new Font("Microsoft YaHei UI", 10.5f),
-                ScrollBars = ScrollBars.None,
+                ScrollBars = ScrollBars.Vertical,
                 Dock = DockStyle.Fill
             };
-            this.txtBox.MouseWheel += delegate(object sender, MouseEventArgs e)
+            this.placeholder = new Label
             {
-                if (e.Delta != 0 && this.txtBox.IsHandleCreated)
-                    SendMessage(this.txtBox.Handle, 0x00B6, IntPtr.Zero, (IntPtr)(e.Delta > 0 ? -2 : 2));
+                Text = "快速记录灵感、待办或临时片段…",
+                ForeColor = Color.FromArgb(138, 142, 134),
+                Font = new Font("Microsoft YaHei UI", 10f),
+                AutoSize = true,
+                Location = new Point(S(16), S(11)),
+                Cursor = Cursors.IBeam
             };
+            this.placeholder.Click += delegate { this.txtBox.Focus(); };
+            this.txtBox.TextChanged += delegate { this.placeholder.Visible = string.IsNullOrEmpty(this.txtBox.Text); };
             bodyWrap.Controls.Add(this.txtBox);
+            bodyWrap.Controls.Add(this.placeholder);
+            this.placeholder.BringToFront();
 
             Controls.Add(bodyWrap);
             Controls.Add(bottomBar);
             Controls.Add(accentBar);
             ApplyTheme();
 
+            saveGuardTimer.Tick += delegate
+            {
+                saveGuardTimer.Stop();
+                if (txtBox.ReadOnly) txtBox.ReadOnly = false;
+            };
+
+            this.Move += delegate
+            {
+                if (!positioning && Visible) hasCustomLocation = true;
+            };
+
             this.KeyDown += delegate(object sender, KeyEventArgs e)
             {
                 if (e.Control && e.KeyCode == Keys.Enter)
                 {
                     e.SuppressKeyPress = true;
+                    CommitNote(e.Shift);
+                }
+                else if (e.Control && !e.Shift && !e.Alt && e.KeyCode == Keys.S)
+                {
+                    e.SuppressKeyPress = true;
                     CommitNote(false);
+                }
+                else if (e.Control && !e.Shift && !e.Alt && e.KeyCode == Keys.A)
+                {
+                    e.SuppressKeyPress = true;
+                    txtBox.SelectAll();
+                }
+                else if (e.Control && !e.Shift && !e.Alt && e.KeyCode == Keys.Back)
+                {
+                    e.SuppressKeyPress = true;
+                    DeletePreviousWord();
                 }
                 else if (e.KeyCode == Keys.Escape)
                 {
@@ -159,6 +211,48 @@ namespace MemoV2
                     this.Hide();
                 }
             };
+        }
+
+        void DeletePreviousWord()
+        {
+            if (txtBox.ReadOnly) return;
+            int pos = txtBox.SelectionStart;
+            int len = txtBox.SelectionLength;
+            string t = txtBox.Text;
+            if (len > 0)
+            {
+                txtBox.Text = t.Remove(pos, len);
+                txtBox.SelectionStart = pos;
+                return;
+            }
+            if (pos <= 0) return;
+            int start = pos - 1;
+            while (start > 0 && char.IsWhiteSpace(t[start])) start--;
+            while (start > 0 && !char.IsWhiteSpace(t[start - 1])) start--;
+            txtBox.Text = t.Remove(start, pos - start);
+            txtBox.SelectionStart = start;
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_DPICHANGED)
+            {
+                int newDpi = (int)(m.WParam.ToInt64() & 0xFFFF);
+                if (newDpi >= 96)
+                {
+                    s = newDpi / 96f;
+                    MinimumSize = new Size(S(310), S(200));
+                    accentBar.Height = S(4);
+                    bottomBar.Height = S(42);
+                    btnOpenMain.Width = S(84);
+                    btnSave.Width = S(68);
+                }
+            }
+            else if (m.Msg == WM_SETTINGCHANGE && IsHandleCreated)
+            {
+                BeginInvoke((Action)delegate { if (!IsDisposed) { ApplyTheme(); ApplyTitleBarTheme(); } });
+            }
+            base.WndProc(ref m);
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -303,6 +397,8 @@ namespace MemoV2
             BackColor = bg;
             txtBox.BackColor = bg;
             txtBox.ForeColor = fg;
+            placeholder.BackColor = bg;
+            placeholder.ForeColor = dark ? Color.FromArgb(135, 140, 134) : Color.FromArgb(140, 144, 138);
             bottomBar.BackColor = barBg;
             tip.ForeColor = dark ? Color.FromArgb(153, 158, 148) : Color.FromArgb(108, 112, 104);
             accentBar.BackColor = accentBg;
@@ -316,7 +412,15 @@ namespace MemoV2
         public void PopupAtCorner()
         {
             Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
-            this.Location = new Point(wa.Right - this.Width - S(18), wa.Bottom - this.Height - S(18));
+            positioning = true;
+            try
+            {
+                if (!hasCustomLocation || !wa.IntersectsWith(new Rectangle(this.Location, this.Size)))
+                {
+                    this.Location = new Point(wa.Right - this.Width - S(18), wa.Bottom - this.Height - S(18));
+                }
+            }
+            finally { positioning = false; }
             if (!this.Visible) this.Show();
             this.Activate();
             this.txtBox.Focus();
@@ -332,17 +436,33 @@ namespace MemoV2
                 if (openInMain && this.onSave != null) this.onSave("", true);
                 return;
             }
+            pendingContent = content;
             this.txtBox.ReadOnly = true;
+            saveGuardTimer.Stop();
+            saveGuardTimer.Start();
             this.Hide();
             if (this.onSave != null) this.onSave(content, openInMain);
         }
 
         public void FinishSave(bool saved)
         {
-            if (!txtBox.ReadOnly) return;
+            saveGuardTimer.Stop();
+            string committed = pendingContent;
+            if (committed == null) return;
+            pendingContent = null;
             txtBox.ReadOnly = false;
-            if (saved) txtBox.Clear();
+            // 保存超过 10 秒时输入框已提前解锁；只有内容未被再次编辑时才清空，避免误删新输入。
+            if (saved)
+            {
+                if (txtBox.Text.Trim() == committed) txtBox.Clear();
+            }
             else PopupAtCorner();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) saveGuardTimer.Dispose();
+            base.Dispose(disposing);
         }
     }
 }

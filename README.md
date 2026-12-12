@@ -8,7 +8,7 @@
 
 ## 获取 Windows 版
 
-支持 **Windows 10 / 11，x64**。前往 [GitHub Releases](https://github.com/SnowBeatRain/memo-windows/releases/latest) 直接下载最新安装版或便携版（也可在 [Actions 构建页](https://github.com/SnowBeatRain/memo-windows/actions/workflows/build.yml?query=branch%3Amain) 下载主分支开发构建）。
+支持 **Windows 10 / 11，x64**。前往 [GitHub Releases](https://github.com/now-hot/memo/releases/latest) 直接下载最新安装版或便携版（也可在 [Actions 构建页](https://github.com/now-hot/memo/actions/workflows/build.yml?query=branch%3Amain) 下载主分支开发构建）。
 
 | 使用方式 | 如何启动 |
 | --- | --- |

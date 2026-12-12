@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.0] - 2026-12-12
+
+### Local storage and privacy
+- Clarified offline use, network requests, storage location and backups in Settings, the welcome note and README.
+- Duplicates of locked notes remain encrypted. Protected notes require confirmation before plaintext export.
+- Password changes refresh the automatic backup, and auto-lock interval changes take effect immediately.
+
+### Performance and interaction
+- Reduced repeated scans during folder navigation, bulk deletion and import. Failed import batches no longer leave partially inserted notes and folders.
+- Fixed global search in focus mode, current-note highlighting, gallery selection counts and fast keyboard selection in sticky notes.
+
+### Windows
+- Manual installation and removal now stop when Memo is running. Interrupted exit saves no longer count as successful.
+- Quick notes ask before resubmitting the same draft while a save is pending.
+
 ## [0.0.14] - 2026-12-12
 
 ### Repository

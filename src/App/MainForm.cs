@@ -186,7 +186,6 @@ namespace MemoV2
             }
             if (m.Msg == Program.WM_GRACEFUL_EXIT)
             {
-                draftExitConfirmed = true;
                 ExitApplication();
                 return;
             }
@@ -227,10 +226,10 @@ namespace MemoV2
                 return;
             }
             DialogResult res = MessageBox.Show(
-                "保存笔记超时，渲染进程可能已无响应。\r\n选择「是」强制退出，选择「否」返回应用重试。",
+                "保存笔记超时，强制退出可能丢失未保存的内容。\r\n选择「是」强制退出，选择「否」返回应用重试。",
                 Program.AppTitle,
                 MessageBoxButtons.YesNo,
-                MessageBoxIcon.Warning);
+                MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
             if (res == DialogResult.Yes)
             {
                 closeSaveComplete = true;
@@ -438,24 +437,39 @@ namespace MemoV2
                 e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited ||
                 e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
             {
-                uiReady = false;
-                if (quickForm != null && !quickForm.IsDisposed) quickForm.FinishSave(false);
-                if (awaitingCloseSave)
+                bool unresponsive = e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive;
+                bool saveInterrupted = awaitingCloseSave;
+                if (saveInterrupted)
                 {
                     closeSaveTimeout.Stop();
                     awaitingCloseSave = false;
-                    closeSaveComplete = true;
-                    BeginInvoke(new Action(ExitApplication));
-                    return;
+                    closeSaveComplete = false;
+                    allowRealExit = false;
+                    draftExitConfirmed = false;
+                    RestoreMainWindow();
+                }
+                // An unresponsive renderer may recover and still acknowledge the pending save.
+                if (!unresponsive)
+                {
+                    uiReady = false;
+                    if (quickForm != null && !quickForm.IsDisposed) quickForm.FinishSave(false);
                 }
                 DialogResult retry = MessageBox.Show(
-                    "界面渲染进程意外中断，是否重新加载备忘录界面？",
+                    (saveInterrupted ? "尚未确认笔记已保存，已取消退出。\r\n" : "") +
+                    (unresponsive ? "备忘录界面暂时无响应。" : "备忘录界面意外中断。") +
+                    "重新加载可能丢失未保存的内容，是否重新加载？",
                     Program.AppTitle,
                     MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Warning);
-                if (retry == DialogResult.Yes && !IsDisposed && webView.CoreWebView2 != null)
+                    MessageBoxIcon.Warning, unresponsive ? MessageBoxDefaultButton.Button2 : MessageBoxDefaultButton.Button1);
+                if (retry == DialogResult.Yes && !IsDisposed)
                 {
-                    try { webView.CoreWebView2.Reload(); } catch { }
+                    if (unresponsive)
+                    {
+                        uiReady = false;
+                        if (quickForm != null && !quickForm.IsDisposed) quickForm.FinishSave(false);
+                    }
+                    try { webView.Reload(); }
+                    catch { MessageBox.Show("界面无法重新加载，请保留速记草稿并重新启动备忘录。", Program.AppTitle); }
                 }
             }
         }

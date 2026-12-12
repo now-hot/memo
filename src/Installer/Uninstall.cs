@@ -18,20 +18,9 @@ namespace MemoUninstaller
         public const string AppTitle = "备忘录";
         public const string RegAppKey = @"Software\KeleMemoApp";
         public const string RegUninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\KeleMemoApp";
-        const int WM_GRACEFUL_EXIT = 0x0400 + 102;
 
         [DllImport("user32.dll")]
         static extern bool SetProcessDPIAware();
-
-        [DllImport("user32.dll")]
-        static extern bool PostMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
-
-        delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-        [DllImport("user32.dll")]
-        static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
-
-        [DllImport("user32.dll")]
-        static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
         [STAThread]
         static int Main(string[] args)
@@ -65,7 +54,17 @@ namespace MemoUninstaller
                 }
             }
 
-            PerformUninstall(installDir, dataDir, deleteData, silent);
+            bool created;
+            using (new System.Threading.Mutex(false, @"Local\KeleMemoApp_SingleInstance", out created))
+            {
+                if (!created)
+                {
+                    if (!silent) MessageBox.Show("备忘录正在运行。请保存草稿，从系统托盘退出备忘录后重试卸载。",
+                        AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return 1;
+                }
+                PerformUninstall(installDir, dataDir, deleteData, silent);
+            }
             return 0;
         }
 
@@ -82,43 +81,9 @@ namespace MemoUninstaller
             return "";
         }
 
-        static void CloseRunningApp(string mainExe)
-        {
-            Process[] procs = Process.GetProcesses();
-            foreach (Process p in procs)
-            {
-                try
-                {
-                    if (string.Equals(p.MainModule.FileName, mainExe, StringComparison.OrdinalIgnoreCase))
-                    {
-                        uint pid = (uint)p.Id;
-                        EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
-                        {
-                            uint winPid;
-                            GetWindowThreadProcessId(hWnd, out winPid);
-                            if (winPid == pid) PostMessage(hWnd, WM_GRACEFUL_EXIT, IntPtr.Zero, IntPtr.Zero);
-                            return true;
-                        }, IntPtr.Zero);
-                        if (!p.WaitForExit(5000))
-                        {
-                            p.Kill();
-                            p.WaitForExit(2000);
-                        }
-                    }
-                }
-                catch { }
-                finally
-                {
-                    try { p.Dispose(); } catch { }
-                }
-            }
-        }
-
         static void PerformUninstall(string installDir, string dataDir, bool deleteData, bool silent)
         {
-            // 1. 先请求正在运行的备忘录优雅保存并退出，超时再终止
             string mainExe = Path.Combine(installDir, AppTitle + ".exe");
-            CloseRunningApp(mainExe);
 
             // 2. 删除桌面和开始菜单快捷方式
             TryDeleteFile(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), AppTitle + ".lnk"));

@@ -26,7 +26,6 @@ namespace MemoInstaller
         public const string AppVersion = BuildVersion.Current;
         public const string RegAppKey = @"Software\KeleMemoApp";
         public const string RegUninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\KeleMemoApp";
-        public const int WM_GRACEFUL_EXIT = 0x0400 + 102;
 
         [DllImport("user32.dll")]
         static extern bool SetProcessDPIAware();
@@ -143,15 +142,6 @@ namespace MemoInstaller
 
     static class InstallEngine
     {
-        [DllImport("user32.dll")]
-        static extern bool PostMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
-
-        delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-        [DllImport("user32.dll")]
-        static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
-        [DllImport("user32.dll")]
-        static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-
         public static bool IsWebView2Installed()
         {
             string[] keys = new string[]
@@ -206,38 +196,6 @@ namespace MemoInstaller
             finally
             {
                 try { if (File.Exists(tmpExe)) File.Delete(tmpExe); } catch { }
-            }
-        }
-
-        static void CloseRunningInstance(string targetExe)
-        {
-            Process[] all = Process.GetProcesses();
-            foreach (Process proc in all)
-            {
-                try
-                {
-                    if (string.Equals(proc.MainModule.FileName, targetExe, StringComparison.OrdinalIgnoreCase))
-                    {
-                        uint pid = (uint)proc.Id;
-                        EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
-                        {
-                            uint winPid;
-                            GetWindowThreadProcessId(hWnd, out winPid);
-                            if (winPid == pid) PostMessage(hWnd, Program.WM_GRACEFUL_EXIT, IntPtr.Zero, IntPtr.Zero);
-                            return true;
-                        }, IntPtr.Zero);
-                        if (!proc.WaitForExit(5000))
-                        {
-                            proc.Kill();
-                            proc.WaitForExit(2000);
-                        }
-                    }
-                }
-                catch { }
-                finally
-                {
-                    try { proc.Dispose(); } catch { }
-                }
             }
         }
 
@@ -421,6 +379,20 @@ namespace MemoInstaller
         public static void RunInstall(InstallOptions opts, Action<int, string> report)
         {
             string installDir = NormalizePath(opts.InstallDir);
+            string targetExe = Path.Combine(installDir, Program.AppTitle + ".exe");
+            // Older versions may discard drafts on an installer exit request.
+            bool created;
+            using (new Mutex(false, @"Local\KeleMemoApp_SingleInstance", out created))
+            {
+                if (!created) throw new IOException("备忘录正在运行。请保存草稿，从系统托盘退出备忘录后重试安装。");
+                InstallFiles(opts, report, installDir, targetExe);
+            }
+            if (opts.LaunchAfter && File.Exists(targetExe))
+                Process.Start(new ProcessStartInfo(targetExe) { WorkingDirectory = installDir, UseShellExecute = true });
+        }
+
+        static void InstallFiles(InstallOptions opts, Action<int, string> report, string installDir, string targetExe)
+        {
             string dataDir = NormalizePath(opts.DataDir);
             if (string.Equals(installDir, dataDir, StringComparison.OrdinalIgnoreCase))
             {
@@ -433,10 +405,6 @@ namespace MemoInstaller
             Directory.CreateDirectory(installDir);
             Directory.CreateDirectory(dataDir);
             Directory.CreateDirectory(Path.Combine(dataDir, "media"));
-
-            // 先请求旧进程优雅保存退出，超时再结束以释放文件占用
-            string targetExe = Path.Combine(installDir, Program.AppTitle + ".exe");
-            CloseRunningInstance(targetExe);
 
             // 解压内嵌 payload.zip
             if (report != null) report(55, "正在释放程序文件…");
@@ -517,11 +485,6 @@ namespace MemoInstaller
             }
 
             if (report != null) report(100, "安装完成！");
-
-            if (opts.LaunchAfter && File.Exists(targetExe))
-            {
-                Process.Start(new ProcessStartInfo(targetExe) { WorkingDirectory = installDir, UseShellExecute = true });
-            }
         }
 
         static void CreateShortcut(string lnkPath, string targetExe, string workDir, string desc)

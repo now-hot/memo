@@ -436,6 +436,14 @@ namespace MemoV2
                 if (openInMain && this.onSave != null) this.onSave("", true);
                 return;
             }
+            if (pendingContent == content)
+            {
+                DialogResult retry = MessageBox.Show(this,
+                    "上次保存还未收到确认。再次提交可能产生重复笔记，是否重试？", Program.AppTitle,
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+                // A late save acknowledgement can clear the draft while the dialog is open.
+                if (retry != DialogResult.Yes || txtBox.Text.Trim() != content) return;
+            }
             pendingContent = content;
             this.txtBox.ReadOnly = true;
             saveGuardTimer.Stop();

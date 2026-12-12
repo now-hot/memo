@@ -110,9 +110,10 @@ const EditorFind = (function () {
     }
 
     function buildRegex(q) {
-      let pat = useRegex ? q : q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      if (wholeWord) pat = '(?<![\\p{L}\\p{N}_])(?:' + pat + ')(?![\\p{L}\\p{N}_])';
-      return new RegExp(pat, matchCase ? 'gu' : 'giu');
+      const inNote = !$('#findbar').hidden;
+      let pat = inNote && useRegex ? q : q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (inNote && wholeWord) pat = '(?<![\\p{L}\\p{N}_])(?:' + pat + ')(?![\\p{L}\\p{N}_])';
+      return new RegExp(pat, inNote && matchCase ? 'gu' : 'giu');
     }
 
     // 把一个查找范围拆成若干段连续文本：<br> 和嵌套列表处断开，嵌套列表项由自己的范围单独查找，

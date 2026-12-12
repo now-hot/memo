@@ -5,8 +5,14 @@ const NoteExportHistory = (function () {
   function create(ctx) {
     async function exportNote(note, format) {
       if (!note) return;
-      if (note.locked && !Store.isUnlockedSession()) { UI.toast('请先解锁备忘录'); return; }
+      const protectedNote = note.locked || Store.isFolderProtected(note.folderId);
+      const canExport = () => Store.getNote(note.id) === note &&
+        (!(note.locked || Store.isFolderProtected(note.folderId)) || (protectedNote && Store.isUnlockedSession()));
+      if (!canExport()) { UI.toast('请重新打开并解锁备忘录'); return; }
+      if (protectedNote && !await UI.confirm('导出未加密的副本？',
+        '导出的文件不受备忘录密码保护。任何能访问该文件的人都可以阅读其中的内容。', '继续导出', true)) return;
       const html = await Store.getNoteHtml(note);
+      if (html == null || !canExport()) { UI.toast('备忘录状态已改变，已取消导出'); return; }
       const safeName = (note.title || '备忘录').replace(/[\\/:*?"<>|]/g, '_').slice(0, 60);
       if (format === 'md') {
         const md = htmlToMarkdown(html);
@@ -18,6 +24,7 @@ const NoteExportHistory = (function () {
         if (r && r.saved) UI.toast('已导出纯文本');
       } else if (format === 'html') {
         const renderedBody = await buildSelfContainedExportHtml(html);
+        if (!canExport()) { UI.toast('备忘录状态已改变，已取消导出'); return; }
         const exportCss = [
           ':root{color-scheme:light dark;--bg:#ffffff;--fg:#232624;--muted:#585d59;--subtle:#f4f5f6;--line:#d8dcd8;--accent:#495e47;--accent-soft:rgba(133,148,131,.18);--check-bg:#647762}',
           '@media(prefers-color-scheme:dark){:root{--bg:#1e1f21;--fg:#f0efea;--muted:#b9bcb6;--subtle:#27292c;--line:#3b3e42;--accent:#a9bca6;--accent-soft:rgba(133,148,131,.24);--check-bg:#859483}}',

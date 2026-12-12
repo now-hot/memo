@@ -1,82 +1,125 @@
-# Memo for Windows
+<p align="center">
+  <img src="assets/memo-icon.svg" width="80" alt="">
+</p>
+<h1 align="center">Memo for Windows</h1>
 
-一款可以离线使用的 Windows 备忘录。左栏选文件夹，中栏翻笔记，右栏接着写。会议记录、读书摘录和随手列的清单，都保存在自己的电脑上。
+<p align="center"><strong>你的笔记，保存在自己的电脑上。</strong></p>
+<p align="center">Windows 10 / 11 x64 · 无需注册 · 离线写作与搜索 · 桌面便利贴</p>
 
-[获取 Windows 版](#获取-windows-版) · [从源码构建](#从源码构建) · [更新日志](CHANGELOG.md)
+<p align="center">
+  <a href="https://github.com/now-hot/memo/releases/latest"><strong>下载 Windows 版</strong></a> ·
+  <a href="#安装与升级">安装与升级</a> ·
+  <a href="#数据与隐私">数据与隐私</a> ·
+  <a href="docs/releases/v0.1.0.md">v0.1.0 更新说明</a> ·
+  <a href="CHANGELOG.md">更新日志</a> ·
+  <a href="https://github.com/now-hot/memo/issues">反馈问题</a>
+</p>
 
-![三栏工作区。左栏底部是「最近删除」，中栏选中了「冬季刊 · 编辑碰头会」，右栏显示这篇笔记的主题和待办清单。](docs/images/workspace.png)
+![Memo 三栏工作区：左侧按文件夹和标签整理，中间查看笔记列表，右侧编辑《城市漫步 · 选题会》的路线、清单与现场笔记。](docs/images/workspace.png)
 
-## 获取 Windows 版
+## 一篇笔记，两种用法
 
-支持 **Windows 10 / 11，x64**。前往 [GitHub Releases](https://github.com/now-hot/memo/releases/latest) 直接下载最新安装版或便携版（也可在 [Actions 构建页](https://github.com/now-hot/memo/actions/workflows/build.yml?query=branch%3Amain) 下载主分支开发构建）。
+<img align="right" src="docs/images/sticky.png" width="278" alt="桌面便利贴中打开同一篇选题会笔记，显示三项待办和完成进度">
 
-| 使用方式 | 如何启动 |
+在主窗口写会议记录，把接下来要做的事列成清单。点击工具栏的 **钉到桌面便利贴**，就能在看资料时勾掉待办。回到主窗口，进度也跟着更新。
+
+- **随手记**：按 `Ctrl + Alt + N` 呼出速记窗口，无需切换当前应用。快捷键可在设置中修改。
+- **放在手边**：点击屏幕边缘的把手展开便利贴，按 `Esc` 收起。需要一直对照时，点图钉保持置顶。
+- **切换清单**：点击便利贴标题搜索并切换笔记，每篇都能单独选纸张颜色。
+
+便利贴和主窗口编辑的是**同一台电脑上的同一篇笔记**，不需要复制，也不涉及跨设备云同步。加锁笔记和加密文件夹内的笔记不会显示在桌面上。
+
+<br clear="right">
+
+## 安装与升级
+
+在 [最新发布页](https://github.com/now-hot/memo/releases/latest) 的 **Assets** 中选择一个文件：
+
+| 用途 | 下载 | 启动方式 |
+| --- | --- | --- |
+| 日常使用 | `Memo-Windows-Setup-v*.exe` | 运行安装程序。程序和笔记可以放在不同目录。 |
+| 免安装试用 | `Memo-Windows-Portable-v*.zip` | 完整解压到可写目录，运行 `备忘录.exe`。 |
+
+**首次启动**需要 Microsoft Edge WebView2。安装版在缺少运行时时会联网下载，便携版请先确认系统已有该组件。日常记录和整理可以离线进行。
+
+**升级前**建议先备份数据。可在「设置 → 软件更新」检查更新。项目迁移后，v0.0.13 及更早版本可能收不到提示。手动升级请先保存草稿，从系统托盘退出应用，再覆盖安装并沿用原数据目录，无需先卸载。
+
+## 记录与查找
+
+| 想做什么 | 可以这样用 |
 | --- | --- |
-| 安装版 | 运行 `Memo-Windows-Setup-v*.exe`。安装时可分别选择程序目录和笔记目录。 |
-| 便携版 | 完整解压 `Memo-Windows-Portable-v*.zip` 到可写目录，双击其中的 `备忘录.exe`。 |
+| 整理长文 | 用标题划分章节，折叠暂时不看的部分。输入 `>>`，链接另一篇笔记或当前笔记的章节。 |
+| 算一笔预算 | 单独一行输入 `单价 = 28`，下一行输入 `单价 * 12 =`，按 `Tab` 得到 `336`。修改单价，结果随之更新。 |
+| 汇总一个项目 | 在正文写下 `#城市漫步` 或 `#采访`，点击标签筛选。把常用的标签组合存成智能文件夹，原笔记不搬家。 |
+| 管理素材 | 粘贴截图、插入手绘草图或拖入文件。在「附件浏览」预览图片、PDF、音视频和文本，再跳回原笔记。 |
+| 迁入或带走 | 在「更多」中导入 Apple 备忘录导出的 ZIP、目录、RTFD、RTF、HTML、Markdown 或纯文本。单篇可导出为 Markdown、纯文本或 HTML。 |
 
-应用使用 Microsoft Edge WebView2 显示界面。若电脑缺少该运行时，安装版会联网下载。安装完成后，日常记录和整理都可以离线进行。
+<details>
+<summary><strong>常用快捷键</strong></summary>
 
-从 v0.0.6 起，可在「设置 → 软件更新」中检查并下载新版本。确认重启后，应用会先保存笔记，再更新程序。安装版和便携版都沿用原来的数据位置。v0.0.3 及更早版本需要先手动升级一次。
-
-## 写一篇笔记
-
-- **把会议记录变成待办。** 用标题划分议题，用清单记录行动项。勾选后可以让已完成项自动移到底部，收起已讨论的章节，继续记下一项。
-- **在正文里算清预算。** 单独一行写下 `单价 = 28`，下一行输入 `单价 * 12 =`，按 `Tab` 填入结果 `336`。修改单价，已有结果会随之更新。
-- **把相关资料放在手边。** 直接粘贴截图（支持双击灯箱缩放、旋转与原生剪贴板复制）、拖入 PDF 或音视频/文本/代码/CSV 等任意文件附件进行应用内快速预览，打开涂鸦画板手绘草图，把网址存成书签预览卡片，或输入 `>>` 链接到另一篇笔记与本篇章节。
-- **随时呼出快速备忘录。** 窗口关闭后可常驻系统托盘，在任意界面按 `Ctrl + Alt + N`（可在设置中更改）即可在屏幕右下角弹出速记小窗。
-- **在桌面直接写便利贴。** 常驻屏幕边缘的精致把手不会在切换桌面或窗口时意外弹出，点击把手即可展开所见即所得便利贴（支持标题、列表、待办清单与常见 Markdown 快捷输入）；切回其他应用、按 `Esc` 或点击收起按钮会自动折回边缘，也可一键固定在屏幕前端。便利贴与备忘录库实时互通，支持多便签切换、颜色主题与自由调整大小。
-
-## 找回之前写的内容
-
-在左栏「文件夹」标题旁新建文件夹，在笔记列表顶部新建笔记。「最近删除」固定在左栏底部，可以将笔记拖入，也可以在其中恢复到原文件夹。
-
-给笔记加上 `#设计`、`#待读` 等标签后，在侧栏选中两个标签，即可切换「匹配全部」或「匹配任一」。右键选中的标签，选择「用标签创建智能文件夹」，就能保存这组筛选条件，笔记仍保存在原文件夹。
-
-「附件浏览」集中显示照片、涂鸦、PDF、音视频、文本文件与网页链接，点击即可直接大图连看或应用内快速预览，并可一键定位原笔记。「最近删除」保留误删的笔记 30 天，未加锁笔记还可以查看和恢复最近的历史版本。
-
-| 常用操作 | 快捷键 |
+| 操作 | 快捷键 |
 | --- | --- |
-| 新建笔记 | `Ctrl + N` |
-| 立即保存并查看结果 | `Ctrl + S` |
-| 撤销当前笔记的编辑 | `Ctrl + Z` |
-| 重做当前笔记的编辑 | `Ctrl + Y` / `Ctrl + Shift + Z` |
-| 全局搜索 | `Ctrl + Shift + F` |
-| 篇内查找 / 替换 | `Ctrl + F` / `Ctrl + H` |
-| 切换列表 / 画廊 | `Ctrl + 1` / `Ctrl + 2` |
-| 切换待办清单 | `Ctrl + Shift + L` |
-| 插入链接 | `Ctrl + K` |
-| 全局呼出快速备忘录 | `Ctrl + Alt + N` |
+| 全局呼出速记 | `Ctrl + Alt + N` |
+| 新建笔记 / 保存 | `Ctrl + N` / `Ctrl + S` |
+| 搜索所有文件夹 | `Ctrl + Shift + F` |
+| 在编辑器内查找，或搜索当前列表、附件 | `Ctrl + F`，取决于焦点 |
+| 篇内替换 / 下一个匹配 / 上一个匹配 | `Ctrl + H` / `F3` / `Shift + F3` |
+| 切换待办清单 / 插入链接 | `Ctrl + Shift + L` / `Ctrl + K` |
+| 撤销 / 重做 | `Ctrl + Z` / `Ctrl + Y` |
+| 列表 / 画廊 | `Ctrl + 1` / `Ctrl + 2` |
+| 立即锁定已解锁的内容 | `Ctrl + L` |
+| 查看快捷键 | `Ctrl + /` |
+
+</details>
 
 ## 数据与隐私
 
-- **文件夹加密。** 在侧栏打开文件夹的「更多操作」或右键菜单，选择「加密文件夹」。使用现有备忘录密码，首次使用时会提示创建密码。子文件夹继承保护，锁定后仅显示最外层加密文件夹的名称。解锁后可查看笔记、历史版本和附件，也可在同一菜单中移除加密。
-- **附件与备份。** 仅供加密文件夹使用的本地附件会加密保存。若普通笔记也引用同一附件，普通笔记仍可使用它的明文副本。应用会更新当前数据目录内的自动备份，之前手动导出或另存到其他位置的副本需单独管理。
-- **保存与备份。** 在设置中可查看或更改数据目录。笔记保存在 `store.json`，图片位于 `media/`。备份到其他位置时，请复制整个数据目录。
-- **单篇加锁。** 笔记锁使用 AES-256-GCM 加密正文，标题仍可用于辨认笔记。图片附件单独存放，加锁前的正文也可能保留在上一版自动备份中。
-- **导入与导出。** 支持直接解析导入 Apple 备忘录导出的 `.zip` 整包（如 `privacy.apple.com` 数据包）、导出目录、`.rtfd` / `.rtf`、带本地图片的 `.html` 与 Markdown，自动还原文件夹结构与附件；也可将单篇笔记导出为 Markdown、纯文本或 HTML。
+**笔记放在哪里？** Memo 不需要账号，也没有内置的云端笔记库。笔记和附件保存在「设置 → 隐私与存储」显示的数据目录。若该目录由 OneDrive 等工具同步，文件也会按这些工具的设置上传。
 
-## 从源码构建
+**什么时候会联网？** 写作、搜索和桌面便利贴都可离线使用。生成网页预览会访问对应网址；检查和下载更新会访问 GitHub；安装时若缺少 WebView2，安装程序会从微软下载运行时。
 
-桌面宿主使用 C# WinForms，编辑界面使用 HTML、CSS 和 JavaScript，通过 WebView2 调用本地文件操作。在 Windows x64 上从仓库根目录运行 PowerShell，脚本会调用 .NET Framework 编译器，并在首次构建时从 NuGet 下载 WebView2 SDK。
+**如何备份或换电脑？** 保存并退出后，复制整个数据目录。只复制 `store.json` 会漏掉 `media/` 中的图片和附件。自动备份与原数据保存在同一目录，不能替代另一块磁盘上的备份。
+
+| 保护方式 | 保护范围 | 注意事项 |
+| --- | --- | --- |
+| 单篇加锁 | 使用 AES-256-GCM 加密正文 | 标题仍可见，加锁会清空该篇历史，独立附件不随正文加密。 |
+| 加密文件夹 | 包含子文件夹、笔记、历史和专属附件 | 锁定后仍可见最外层文件夹名称。普通笔记也引用的附件可能保留明文副本。 |
+
+- **离开电脑前**：按 `Ctrl + L` 立即锁定。默认空闲 15 分钟后自动锁定；关闭主窗口默认只隐藏到托盘。
+- **误删或误改时**：「最近删除」保留已删除笔记 30 天；未单独加锁的笔记还可查看和恢复历史版本。
+- **复制与分享**：在 Memo 内创建的加锁笔记副本仍然加锁。导出文件不受密码保护。修改密码不会改变过去导出的文件、手动备份或旧数据目录中的副本。
+
+## 开发与验证
+
+桌面宿主使用 C# WinForms，编辑器通过 WebView2 运行 HTML、CSS 和 JavaScript。在 Windows x64 上从仓库根目录执行以下 PowerShell 命令。首次构建会从 NuGet 下载并校验固定版本的 WebView2 SDK。
 
 ```powershell
 # 编译并启动开发版
 powershell -ExecutionPolicy Bypass -File .\scripts\build-dev.ps1 -Run
 
-# 生成安装包和便携压缩包，输出到 dist 目录
+# 生成安装版和便携版，输出到 dist
 powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
 ```
 
 <details>
-<summary>调试、版本管理与静默安装</summary>
+<summary><strong>测试、调试与静默安装</strong></summary>
 
-开发版支持 `-Run -DevTools`，可打开 WebView2 开发者工具。版本号来自 [VERSION](VERSION)，调整版本可使用 [bump-version.ps1](scripts/bump-version.ps1)。推送 `v*` 标签会触发 [GitHub 发布流程](.github/workflows/build.yml)。
-
-静默安装时可以分别指定程序和数据目录。以下示例适用于 v0.0.13。
+WebUI 测试使用 Node.js 22。浏览器回归另需 Playwright 和 Chrome 或 Chromium。将 `PLAYWRIGHT_PATH` 指向本机 Playwright 的 `index.mjs`；脚本找不到 Playwright 时会跳过测试。
 
 ```powershell
-.\dist\Memo-Windows-Setup-v0.0.13.exe /S "/INSTALLDIR=D:\Apps\备忘录" "/DATADIR=D:\MemoData" /NOLAUNCH
+node --test tests/webui-unit.test.mjs
+powershell -ExecutionPolicy Bypass -File .\tests\run-host-tests.ps1
+node tests/e2e-browser.mjs
+```
+
+浏览器回归使用模拟笔记和宿主消息，覆盖编辑、搜索、便利贴、附件及大目录切换。它不替代 Windows 上的安装、升级和退出测试。
+
+开发版加 `-DevTools` 可打开调试工具。版本号来自 [VERSION](VERSION)，可用 [bump-version.ps1](scripts/bump-version.ps1) 调整。推送 `v*` 标签会触发 [GitHub 发布流程](.github/workflows/build.yml)。
+
+静默安装示例，文件名请替换为实际版本：
+
+```powershell
+.\dist\Memo-Windows-Setup-v0.1.0.exe /S "/INSTALLDIR=D:\Apps\备忘录" "/DATADIR=D:\MemoData" /NOLAUNCH
 ```
 
 </details>

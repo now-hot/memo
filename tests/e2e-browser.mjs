@@ -88,17 +88,40 @@ try {
     assert.equal(await page.locator('#btn-redo').isDisabled(), false);
     await page.click('#btn-redo');
 
-    // Global search check
-    await page.fill('#search', 'E2E 回归');
-    await page.waitForTimeout(200);
+    // Global search reveals the list and refreshes hits without reloading the selected note.
+    await page.focus('#editor');
+    await page.keyboard.press('Control+f');
+    await page.click('#find-opt-case');
+    await page.click('#find-done');
+    await page.click('#esb-focus');
+    assert.equal(await page.isVisible('#search'), false);
+    await page.keyboard.press('Control+Shift+f');
+    assert.equal(await page.isVisible('#search:focus'), true);
+    const beforeSearch = await page.textContent('#editor');
+    await page.fill('#search', 'e2e 回归');
+    await page.locator('#editor .find-hit').filter({ hasText: 'E2E' }).first().waitFor();
     const hitCount = await page.locator('#notelist .note-item').count();
     assert.equal(hitCount, 1);
+    await page.fill('#search', '价格');
+    await page.locator('#editor .find-hit').filter({ hasText: '价格' }).first().waitFor();
+    assert.equal(await page.locator('#editor .find-hit').count(), 2);
     await page.click('#search-clear');
-    await page.waitForTimeout(200);
+    assert.equal(await page.locator('#editor .find-hit').count(), 0);
+    assert.equal(await page.textContent('#editor'), beforeSearch);
+    assert.equal(await page.isEnabled('#btn-undo'), true);
 
-    // Gallery mode switch & back to list
+    // Filtering a gallery selection must also update the bulk action bar.
     await page.click('#view-seg button[data-view="gallery"]');
     await page.locator('#notelist .gcard').first().waitFor();
+    for (const [query, count] of [['E2E 回归', 1], ['no-gallery-match-XYZ', 0]]) {
+      await page.focus('#notelist');
+      await page.keyboard.press('Control+a');
+      assert.equal(await page.isVisible('#gallery-multi-bar'), true);
+      await page.fill('#search', query);
+      await page.waitForFunction(n => document.querySelectorAll('#notelist .gcard').length === n, count);
+      assert.equal(await page.isVisible('#gallery-multi-bar'), false);
+      await page.click('#search-clear');
+    }
     await page.click('#view-seg button[data-view="list"]');
     await page.locator('#notelist .note-item').first().waitFor();
 
@@ -268,6 +291,19 @@ try {
     const selected = await page.evaluate(() => window.__sent.filter(m => m.type === 'selectNote'));
     assert.ok(selected.length >= 1 && selected[selected.length - 1].noteId === 'n2');
 
+    // Dispatch input and Enter in one task, before the drawer's search timer can run.
+    await page.click('#st-switcher-btn');
+    await page.locator('#st-drawer-query').evaluate(input => {
+      for (const query of ['no-drawer-match-XYZ', '第二条']) {
+        input.value = query;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      }
+    });
+    const quickSelections = await page.evaluate(() => window.__sent.filter(m => m.type === 'selectNote'));
+    assert.equal(quickSelections.length, selected.length + 1);
+    assert.equal(quickSelections.at(-1).noteId, 'n2');
+
     // Drop an image away from selected text and acknowledge the actual host request.
     const dropImage = () => page.locator('#st-editor').evaluate(ed => {
       ed.focus();
@@ -366,6 +402,45 @@ try {
     await context.close();
   }
 
+  // Measure synchronous click-to-layout time, not paint or disk I/O. Avoid a machine-specific timing gate.
+  {
+    const folders = Array.from({ length: 3000 }, (_, i) => ({
+      id: 'f' + i, name: 'Folder ' + i, parentId: i ? 'f' + Math.floor((i - 1) / 8) : null, collapsed: true,
+    }));
+    folders.push({ id: 'notes', name: '备忘录', system: true, parentId: null });
+    const notes = Array.from({ length: 1200 }, (_, i) => ({
+      id: 'n' + i, folderId: i % 2 === 0 ? 'notes' : 'f' + i, title: 'note ' + i,
+      plain: 'note ' + i, html: '<h1>note ' + i + '</h1>', attachments: [], tags: [],
+      created: Date.now() - i * 1000, modified: Date.now() - i * 1000,
+    }));
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    page.on('pageerror', e => pageErrors.push('folders: ' + e.message));
+    await page.addInitScript(data => localStorage.setItem('memo_v2_store', JSON.stringify(data)),
+      { version: 2, notes, folders, settings: { groupByDate: false }, smartFolders: [] });
+    await page.goto(baseUrl + '/index.html');
+    await page.locator('#notelist .note-item').first().waitFor();
+    const timings = await page.evaluate(async () => {
+      const row = name => [...document.querySelectorAll('.sb-name')].find(el => el.textContent === name).closest('button');
+      const times = [];
+      for (let i = -3; i < 11; i++) {
+        row('所有备忘录').click();
+        await new Promise(requestAnimationFrame);
+        const folder = row('Folder 0');
+        const start = performance.now();
+        folder.click();
+        const height = document.querySelector('#notelist').offsetHeight;
+        if (i >= 0) times.push(performance.now() - start);
+        if (!height || !document.querySelector('#notelist .note-item') ||
+            document.querySelector('.sb-row.active .sb-cnt').textContent !== '600') throw Error('Incorrect folder contents');
+        await new Promise(requestAnimationFrame);
+      }
+      return times.sort((a, b) => a - b);
+    });
+    console.log('[e2e] 3000-folder click to layout, median of 11: ' + timings[5].toFixed(1) + 'ms');
+    await context.close();
+  }
+
   // 4. WebView2 host bridge E2E (desktop settings, hotkey conflict notice, orphan cleanup, sticky sync)
   {
     const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -417,6 +492,12 @@ try {
 
     // Verify orphan media cleanup button calls host and shows toast
     await page.click('#settings-tab-privacy');
+    const privacyText = await page.locator('#settings-panel-privacy').textContent();
+    assert.match(privacyText, /笔记和附件保存在此目录/);
+    assert.match(privacyText, /网页预览.*GitHub/);
+    await page.click('#settings-tab-updates');
+    assert.ok((await page.locator('#settings-panel-updates').textContent()).includes('当前版本 v' + appVersion));
+    await page.click('#settings-tab-privacy');
     await page.locator('#settings-panel-privacy button:has-text("清理未引用附件")').click();
     await page.waitForTimeout(150);
     const cleanupCalls = await page.evaluate(() => window.__hostCalls.filter(c => c.cmd === 'cleanupOrphanMedia'));
@@ -462,6 +543,17 @@ try {
         .map(c => [c.cmd, c.payload.sequence, c.payload.saved ?? c.payload.ok]);
     });
     assert.deepEqual(receipts, [['finishQuickNote', 2, true], ['finishQuickNote', 1, true], ['finishCloseSave', 2, true]]);
+
+    await page.evaluate(async () => {
+      await Store.setupPassword('mock-password', '');
+      const note = Store.createNote('notes', '<h1>Private</h1><div>secret text</div>');
+      await Store.lockNote(note);
+      window.pendingExport = NoteExportHistory.create({}).exportNote(note, 'txt');
+    });
+    await page.getByText('导出未加密的副本？').waitFor();
+    await page.getByRole('button', { name: '取消', exact: true }).click();
+    await page.evaluate(() => window.pendingExport);
+    assert.equal(await page.evaluate(() => window.__hostCalls.some(c => c.cmd === 'exportFile')), false);
 
     await context.close();
   }

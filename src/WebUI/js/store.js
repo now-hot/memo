@@ -336,14 +336,14 @@ const Store = (function () {
     const now = Date.now();
     const welcomeHtml = [
       '<h1>欢迎使用备忘录</h1>',
-      '<div>这是一份完全保存在本机的离线手账备忘录，支持富文本、清单、折叠章节、数学计算、桌面便利贴与密码锁定。 #使用指南</div>',
+      '<div>笔记和附件保存在你的电脑上。无需注册，离线也能记录、整理和搜索。 #使用指南</div>',
       '<h2>常用功能速览</h2>',
       '<ul class="checklist">',
       '<li data-checked="true">点击圆圈勾选待办事项（已勾选项可自动沉底）</li>',
       '<li data-checked="false">选中文字点击上方 <b>Aa</b> 试试五色双色调高亮：<mark class="hl-orange">重点账号</mark>、<mark class="hl-mint">灵感闪现</mark>、<mark class="hl-purple">待跟进</mark></li>',
       '<li data-checked="false">把鼠标移到标题左侧箭头，可一键折叠或展开整个章节</li>',
       '<li data-checked="false">输入 <b>&gt;&gt;</b> 可快速链接到其他备忘录或本篇章节</li>',
-      '<li data-checked="false">需要存敏感账号时，点右上角锁图标开启 AES-256 加密锁定</li>',
+      '<li data-checked="false">单篇加锁会加密正文，标题仍可见。需要保护附件时，使用加密文件夹。</li>',
       '</ul>',
       '<h2>数学备忘录示例</h2>',
       '<div>月费 = 28</div>',
@@ -747,6 +747,12 @@ const Store = (function () {
   }
 
   /* ---------------- 锁定 / 解锁逻辑 ---------------- */
+  function setAutoLockMinutes(minutes) {
+    if (data.settings.autoLockMinutes === minutes) return;
+    data.settings.autoLockMinutes = minutes;
+    resetIdleLockTimer(true);
+  }
+
   function hasPassword() { return !!(data && data.lockConfig); }
   function isUnlockedSession() { return !!sessionVaultKey; }
   function getPasswordHint() { return (data && data.lockConfig && data.lockConfig.hint) || ''; }
@@ -811,6 +817,8 @@ const Store = (function () {
     const vk = await CryptoBox.unlockVault(oldPw, data.lockConfig);
     await openFolderVaults(vk);
     data.lockConfig = await CryptoBox.rewrapVault(vk, newPw, newHint);
+    // The previous backup still wraps the same vault key with the old password.
+    privacyRevision++;
     await persistNow(true);
   }
 
@@ -890,14 +898,9 @@ const Store = (function () {
     return html;
   }
 
-  async function lockNote(note) {
-    if (!sessionVaultKey) throw new Error('未解锁会话');
-    const html = note.locked ? (await getNoteHtml(note)) : (note.html || '');
-    const meta = analyzeHtml(html);
-    note.enc = await CryptoBox.encryptText(sessionVaultKey, html, 'note:' + note.id);
+  function setLockedContent(note, title, html) {
     note.locked = true;
-    note.title = meta.title;
-    // 锁定备忘录不将正文、预览、标签、缩略图落盘，并触发安全备份轮换避免明文残留在 store.backup.json
+    note.title = title;
     note.html = '';
     note.preview = '已锁定';
     note.plain = note.title;
@@ -912,9 +915,49 @@ const Store = (function () {
     note.history = [];
     note.thumb = null;
     sessionHtml.set(note.id, html);
-    privacyRevision++;
     mediaSyncDirty = true;
+  }
+
+  async function lockNote(note) {
+    if (!sessionVaultKey) throw new Error('未解锁会话');
+    const html = note.locked ? (await getNoteHtml(note)) : (note.html || '');
+    const meta = analyzeHtml(html);
+    note.enc = await CryptoBox.encryptText(sessionVaultKey, html, 'note:' + note.id);
+    setLockedContent(note, meta.title, html);
+    privacyRevision++;
     await persistNow(true);
+  }
+
+  async function duplicateNote(note) {
+    if (locking || !note || getNote(note.id) !== note || note.deletedAt || !getFolder(note.folderId)) {
+      throw new Error('备忘录不可用，请重试。');
+    }
+    const { folderId, paper } = note;
+    requireOpenFolder(folderId);
+    if (!note.locked) {
+      const copy = createNote(folderId, note.html || '');
+      copy.paper = paper;
+      if (copy.hasAttachment) mediaSyncDirty = true;
+      return copy;
+    }
+
+    const key = sessionVaultKey;
+    if (!key) throw new Error('请先解锁备忘录再创建副本');
+    const html = await getNoteHtml(note);
+    if (html == null || !note.enc) throw new Error('无法读取加锁备忘录。');
+    // Bind the ciphertext to the new ID before any save can see the copy.
+    const copy = buildNoteFromHtml({ folderId, paper });
+    copy.enc = await CryptoBox.encryptText(key, html, 'note:' + copy.id);
+    if (locking || sessionVaultKey !== key || getNote(note.id) !== note || note.deletedAt ||
+        !note.locked || sessionHtml.get(note.id) !== html || note.folderId !== folderId ||
+        !getFolder(folderId) || isFolderSealed(folderId)) {
+      throw new Error('备忘录或锁定状态已更改，请重试。');
+    }
+    setLockedContent(copy, note.title, html);
+    data.notes.unshift(copy);
+    noteById.set(copy.id, copy);
+    saveDebounced();
+    return copy;
   }
 
   async function unlockRemoveNoteLock(note) {
@@ -971,21 +1014,7 @@ const Store = (function () {
     }
     if (touchTime !== false) note.modified = Date.now();
     if (note.locked) {
-      note.title = meta.title;
-      note.preview = '已锁定';
-      note.plain = meta.title;
-      note.tags = [];
-      note.noteLinks = [];
-      note.attachments = [];
-      note.history = [];
-      note.thumb = null;
-      note.hasChecklist = false;
-      note.hasUnchecked = false;
-      note.todoTotal = 0;
-      note.todoDone = 0;
-      note.hasAttachment = false;
-      sessionHtml.set(note.id, html);
-      mediaSyncDirty = true;
+      setLockedContent(note, meta.title, html);
       await encryptEdit(note, html);
     } else {
       if (meta.attachments.length !== prevAttCount || html.indexOf('https://media.memo/') >= 0) {
@@ -1043,7 +1072,7 @@ const Store = (function () {
     return Bridge.call('cleanupOrphanMedia', { keepNames, force: !!force });
   }
 
-  function ensureFolderPath(chain, fallbackFolderId) {
+  function ensureFolderPath(chain, fallbackFolderId, foldersByParent, newFolders) {
     if (!Array.isArray(chain) || !chain.length) {
       const dest = getFolder(fallbackFolderId) ? fallbackFolderId : 'notes';
       requireOpenFolder(dest);
@@ -1054,11 +1083,14 @@ const Store = (function () {
     for (const rawName of chain) {
       const name = String(rawName || '').trim();
       if (!name) continue;
-      let existing = data.folders.find(f => !f.system && f.parentId === parentId && f.name.toLowerCase() === name.toLowerCase());
+      if (!foldersByParent.has(parentId)) foldersByParent.set(parentId, new Map());
+      const siblings = foldersByParent.get(parentId);
+      const key = name.toLowerCase();
+      let existing = siblings.get(key);
       if (!existing) {
         existing = { id: 'f_' + uid(), name, parentId, system: false, sortBy: null, sortDir: null, collapsed: false };
-        data.folders.push(existing);
-        folderById.set(existing.id, existing);
+        newFolders.push(existing);
+        siblings.set(key, existing);
       }
       requireOpenFolder(existing.id);
       parentId = existing.id;
@@ -1079,9 +1111,21 @@ const Store = (function () {
 
   function importParsedNotes(items, defaultFolderId) {
     if (!Array.isArray(items) || !items.length) return [];
+    const foldersByParent = new Map();
+    const newFolders = [];
+    if (items.some(it => Array.isArray(it.folders) && it.folders.length)) {
+      for (const folder of data.folders) {
+        if (folder.system) continue;
+        const { parentId } = folder;
+        if (!foldersByParent.has(parentId)) foldersByParent.set(parentId, new Map());
+        const siblings = foldersByParent.get(parentId);
+        const key = folder.name.toLowerCase();
+        if (!siblings.has(key)) siblings.set(key, folder);
+      }
+    }
     const created = [];
     for (const it of items) {
-      const folderId = ensureFolderPath(it.folders, defaultFolderId);
+      const folderId = ensureFolderPath(it.folders, defaultFolderId, foldersByParent, newFolders);
       let html = '';
       if (it.format === 'html') html = sanitizeHtml(it.content || '');
       else if (it.format === 'md') html = markdownToHtml(it.content || '');
@@ -1089,7 +1133,7 @@ const Store = (function () {
 
       if (!html.trim() && it.name) {
         html = '<h1>' + esc(it.name) + '</h1>';
-      } else if (it.name && htmlToText(html).trim().split('\n')[0] !== it.name && it.format === 'html' && !/^<h[1-3]/i.test(html.trim())) {
+      } else if (it.name && it.format === 'html' && !/^<h[1-3]/i.test(html.trim()) && htmlToText(html).trim().split('\n')[0] !== it.name) {
         html = '<h1>' + esc(it.name) + '</h1>' + html;
       }
 
@@ -1105,9 +1149,21 @@ const Store = (function () {
         created: Number(it.created) || Date.now(),
         modified: Number(it.modified) || Date.now(),
       });
-      data.notes.unshift(n);
-      noteById.set(n.id, n);
       created.push(n);
+    }
+    // 整批解析成功后再写入；一次移位保留数组引用和逐条前插的顺序。
+    const notes = data.notes;
+    const previousLength = notes.length;
+    notes.length += created.length;
+    notes.copyWithin(created.length, 0, previousLength);
+    for (let i = 0; i < created.length; i++) {
+      const note = created[i];
+      notes[created.length - 1 - i] = note;
+      noteById.set(note.id, note);
+    }
+    for (const folder of newFolders) {
+      data.folders.push(folder);
+      folderById.set(folder.id, folder);
     }
     mediaSyncDirty = true;
     saveDebounced();
@@ -1243,13 +1299,17 @@ const Store = (function () {
   }
 
   function descendantFolderIds(folderId) {
-    const out = [folderId];
-    for (let i = 0; i < out.length; i++) {
-      for (const f of data.folders) {
-        if (f.parentId === out[i]) out.push(f.id);
-      }
+    const children = new Map();
+    for (const { parentId, id } of data.folders) {
+      if (!children.has(parentId)) children.set(parentId, []);
+      children.get(parentId).push(id);
     }
-    return out;
+    // Set 按插入序遍历新增项，兼作广度优先队列和防环集合。
+    const ids = new Set([folderId]);
+    for (const parentId of ids) {
+      for (const id of children.get(parentId) || []) ids.add(id);
+    }
+    return Array.from(ids);
   }
 
   function moveFolder(folderId, newParentId) {
@@ -1438,6 +1498,7 @@ const Store = (function () {
     analyzeHtml,
     buildNoteFromHtml,
     createNote,
+    duplicateNote,
     isNoteEmpty,
     getNote,
     getFolder,
@@ -1464,6 +1525,7 @@ const Store = (function () {
     buildAttachmentCardHtml,
     importParsedNotes,
     // Lock APIs
+    setAutoLockMinutes,
     hasPassword,
     isFolderProtected,
     isFolderSealed,

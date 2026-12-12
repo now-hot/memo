@@ -1226,14 +1226,16 @@ const App = (function () {
     }
     if (selectedIds.size === 0 && autoSelectFirst && list.length > 0 && Store.settings.viewMode !== 'gallery') {
       selectedIds.add(list[0].id);
-      activeNoteId = list[0].id;
       lastClickedId = list[0].id;
       renderNoteSelectionClasses();
+    } else {
+      updateGalleryMultiBar();
     }
-    const nextSingle = selectedIds.size === 1 ? Array.from(selectedIds)[0] : null;
-    if (nextSingle !== Editor.currentNoteId || selectedIds.size !== 1) {
+    activeNoteId = selectedIds.size === 1 ? Array.from(selectedIds)[0] : null;
+    if (!activeNoteId || activeNoteId !== Editor.currentNoteId) {
       return openEditorForSelection();
     }
+    if (nav.kind !== 'trash' && $('#findbar').hidden) Editor.runFind(searchQuery.trim());
     updateToolbarDisabledState();
   }
 
@@ -1385,7 +1387,8 @@ const App = (function () {
   async function deleteNotesWithConfirm(ids) {
     if (!ids || !ids.length) return;
     const prevList = cachedVisibleList.slice();
-    const firstIdx = prevList.findIndex(n => ids.includes(n.id));
+    const removed = new Set(ids);
+    const firstIdx = prevList.findIndex(n => removed.has(n.id));
     if (nav.kind === 'trash') {
       const ok = await UI.confirm('永久删除备忘录？', '此操作无法撤销，这 ' + ids.length + ' 个备忘录将被彻底清除。', '永久删除', true);
       if (!ok) return;
@@ -1416,7 +1419,7 @@ const App = (function () {
     ids.forEach(id => selectedIds.delete(id));
     if (galleryEditing && selectedIds.size === 0) { galleryEditing = false; updateViewModeClasses(); }
     if (selectedIds.size === 0 && firstIdx >= 0 && Store.settings.viewMode !== 'gallery') {
-      const remain = prevList.filter(n => !ids.includes(n.id));
+      const remain = prevList.filter(n => !removed.has(n.id));
       const adj = remain[Math.min(firstIdx, remain.length - 1)];
       if (adj) {
         selectedIds = new Set([adj.id]);
@@ -1560,10 +1563,9 @@ const App = (function () {
   }
 
   async function duplicateNote(note) {
-    if (note.locked && !Store.isUnlockedSession()) { UI.toast('请先解锁备忘录再创建副本'); return; }
-    const html = await Store.getNoteHtml(note);
-    const copy = Store.createNote(note.folderId, html);
-    copy.paper = note.paper;
+    let copy;
+    try { copy = await Store.duplicateNote(note); }
+    catch (e) { UI.toast('创建副本失败：' + e.message); return; }
     selectedIds = new Set([copy.id]);
     activeNoteId = copy.id;
     renderAll(false);
@@ -2459,6 +2461,15 @@ const App = (function () {
   }
 
   function bindGlobalShortcuts() {
+    const focusSearch = () => {
+      if ($('#app').classList.contains('list-collapsed')) {
+        Store.settings.listCollapsed = false;
+        applyEditorLayout();
+        Store.save();
+      }
+      $('#search').focus();
+      $('#search').select();
+    };
     // Provide native-like Cut/Copy/Paste/Select All context menu for all <input>/<textarea> controls
     document.addEventListener('contextmenu', (e) => {
       const inp = e.target && e.target.closest ? e.target.closest('input, textarea') : null;
@@ -2526,8 +2537,7 @@ const App = (function () {
           searchQuickFilter = null;
           switchNav({ kind: 'all' });
         }
-        $('#search').focus();
-        $('#search').select();
+        focusSearch();
       } else if (k === 'f' && !e.altKey && !e.shiftKey) {
         e.preventDefault();
         if (nav.kind === 'attachments') {
@@ -2539,7 +2549,7 @@ const App = (function () {
             || $('#findbar').contains(document.activeElement)
             || (Store.settings.viewMode === 'gallery' && galleryEditing);
           if (inEditorOrFind && activeNoteId) Editor.openFindBar(false);
-          else { $('#search').focus(); $('#search').select(); }
+          else focusSearch();
         }
       } else if (k === 'h' && !e.shiftKey && !e.altKey) {
         if (activeNoteId && nav.kind !== 'attachments') { e.preventDefault(); Editor.openFindBar(true); }

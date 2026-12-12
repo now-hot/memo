@@ -263,7 +263,7 @@ const SettingsModal = (function () {
         h('img', { class: 'about-icon', src: 'assets/memo-icon.svg', alt: '备忘录应用图标' }),
         h('div', { class: 'about-info' },
           h('div', { class: 'about-name', text: 'Memo for Windows' }),
-          h('div', { class: 'about-sub', text: '温润莫兰迪手账 · 纯本地离线备忘录与桌面便利贴' })));
+          h('div', { class: 'about-sub', text: '本地备忘录与桌面便利贴 · 无需账号，可离线使用' })));
 
       const categories = [
         ['appearance', '外观', 'appearance', [themeChoices, styleChoices, accentChoices, group('笔记列表', row('排序方式', sortSel), row('按日期分组', groupSel))]],
@@ -279,7 +279,10 @@ const SettingsModal = (function () {
         ]],
         ['privacy', '隐私与存储', 'lock', [
           group('密码保护', row('备忘录与文件夹密码', pwBtn), row('自动上锁', lockTimeSel)),
-          group('数据目录', pathLabel, h('div', { class: 'settings-actions' }, folderBtn, changeFolderBtn, cleanupBtn)),
+          group('数据目录', pathLabel, h('div', { class: 'settings-actions' }, folderBtn, changeFolderBtn, cleanupBtn),
+            h('p', { class: 'settings-detail', text: '笔记和附件保存在此目录。备份时请先退出应用，再复制整个目录。' })),
+          Bridge.isWV2 ? group('网络访问',
+            h('p', { class: 'settings-detail', text: '记录和搜索可离线完成。生成网页预览会访问对应网址，检查和下载更新会访问 GitHub。' })) : null,
         ]],
         ['updates', '软件更新', 'download', [group('关于与更新', aboutBrand, row(Store.appVersion ? '当前版本 v' + Store.appVersion : '浏览器预览', updateBtn), updateStatus)]],
       ];
@@ -355,7 +358,7 @@ const SettingsModal = (function () {
         s.mathMode = mathSel.value;
         s.closeToTray = traySel.value === 'true';
         s.quickNoteHotkey = hkSel.value;
-        s.autoLockMinutes = Number(lockTimeSel.value) || 0;
+        Store.setAutoLockMinutes(Number(lockTimeSel.value) || 0);
         Store.save();
         await ctx.syncTraySettings(announceHotkey);
         refreshHotkeyStatus();

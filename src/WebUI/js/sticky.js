@@ -489,6 +489,10 @@
   function openDrawer(open) {
     const show = open == null ? drawer.hidden : !!open;
     if (show) flushPendingEdit();
+    else {
+      clearTimeout(drawerSearchTimer);
+      drawerSearchTimer = 0;
+    }
     drawer.hidden = !show;
     switcherBtn.setAttribute('aria-expanded', String(show));
     updateFooterVisibility();
@@ -522,6 +526,8 @@
   }
 
   function renderDrawerList() {
+    clearTimeout(drawerSearchTimer);
+    drawerSearchTimer = 0;
     const query = (drawerQuery.value || '').trim().toLowerCase();
     if (drawerClearBtn) drawerClearBtn.hidden = !query;
     const filtered = allNotes.filter(n => !query ||
@@ -963,7 +969,7 @@
     drawerQuery.addEventListener('input', () => {
       if (drawerClearBtn) drawerClearBtn.hidden = !drawerQuery.value.trim();
       clearTimeout(drawerSearchTimer);
-      drawerSearchTimer = setTimeout(() => renderDrawerList(), 80);
+      drawerSearchTimer = setTimeout(renderDrawerList, 80);
     });
     if (drawerClearBtn) {
       drawerClearBtn.addEventListener('click', () => {
@@ -974,7 +980,7 @@
       });
     }
     drawerQuery.addEventListener('keydown', e => {
-      if (e.isComposing) return;
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -986,6 +992,9 @@
           openDrawer(false);
         }
         return;
+      }
+      if (drawerSearchTimer && (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter')) {
+        renderDrawerList();
       }
       if (e.key === 'ArrowDown' && drawerItems.length) {
         e.preventDefault();

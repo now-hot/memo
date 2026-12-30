@@ -6,8 +6,17 @@ const DesktopStickySync = (function () {
     let desktopNoteRequest = 0;
     let desktopSent = null;
     let desktopAckSeq = 0;
-    let desktopStatusTimer = null;
+    let pendingDesktopSave = null;
     let desktopMigration = null;
+
+    // The Store owns the debounce and the disk write. Only acknowledge the latest
+    // edit after that write finishes; retain a failed edit for an explicit retry.
+    window.addEventListener('memo:save-status', ({ detail }) => {
+      if (!pendingDesktopSave || !detail || !['saved', 'error'].includes(detail.status)) return;
+      const saved = detail.status === 'saved';
+      Bridge.call('setDesktopNoteStatus', { ...pendingDesktopSave, saved }).catch(() => { });
+      if (saved) pendingDesktopSave = null;
+    });
 
     function getDesktopNote() {
       const note = Store.getNote(Store.settings.desktopNoteId);
@@ -214,7 +223,7 @@ const DesktopStickySync = (function () {
     async function handleDesktopNoteAction(msg) {
       const type = msg && msg.type;
       if (type === 'editHtml') {
-        handleDesktopNoteEdit(msg);
+        await handleDesktopNoteEdit(msg);
       } else if (type === 'requestNotesIndex') {
         desktopSent = null;
         pushDesktopNote(null, true);
@@ -337,30 +346,42 @@ const DesktopStickySync = (function () {
       }
     }
 
-    function handleDesktopNoteEdit(msg) {
+    async function handleDesktopNoteEdit(msg) {
       const html = String(msg.html || '<div><br></div>');
       const seq = typeof msg.seq === 'number' ? msg.seq : 0;
       let note = msg.noteId ? Store.getNote(msg.noteId) : getDesktopNote();
-      if (note && (note.deletedAt || desktopBlockReason(note))) { pushDesktopNote(null, true); return; }
+      pendingDesktopSave = null;
+      // 被锁定、已删除或目录已封存时这次编辑无法写入。仍确认这个序号，
+      // 否则便利贴会一直带着未确认编号，导致每次退出都被拒绝。
+      if ((msg.noteId && !note) || (note && (note.deletedAt || desktopBlockReason(note)))) {
+        desktopAckSeq = seq;
+        pushDesktopNote(null, true);
+        return;
+      }
 
       let created = false;
       try {
         if (!note) {
-          if (Store.isFolderSealed('notes')) { pushDesktopNote(null, true); return; }
-          if (!htmlToText(html).trim() && !/<img\b/i.test(html)) return;
+          if (Store.isFolderSealed('notes')) { desktopAckSeq = seq; pushDesktopNote(null, true); return; }
+          if (!htmlToText(html).trim() && !/<img\b/i.test(html)) {
+            desktopAckSeq = seq;
+            pushDesktopNote(seq, false);
+            return;
+          }
           note = Store.createNote('notes', html);
           note.stickyColor = Store.settings.desktopPendingColor || 'auto';
           Store.settings.desktopNoteId = note.id;
           addDesktopStickyId(note.id);
           created = true;
         } else {
-          Store.updateNoteHtml(note, html, true).catch(() => Bridge.call('setDesktopNoteStatus', { saved: false }));
+          await Store.updateNoteHtml(note, html, true);
         }
       } catch (e) {
-        Bridge.call('setDesktopNoteStatus', { saved: false });
+        await Bridge.call('setDesktopNoteStatus', { saved: false, seq, noteId: msg.noteId || null }).catch(() => { });
         return;
       }
 
+      pendingDesktopSave = { seq, noteId: note.id };
       desktopAckSeq = seq;
       if (created) {
         ctx.renderNoteList();
@@ -375,14 +396,6 @@ const DesktopStickySync = (function () {
       }
       // Only include full 60-note index when a brand-new note was created; regular edits send lightweight ack.
       if (created || seq > 0) pushDesktopNote(seq, created);
-
-      // Coalesce status flush cleanly instead of forcing premature disk writes during rapid typing.
-      clearTimeout(desktopStatusTimer);
-      desktopStatusTimer = setTimeout(async () => {
-        let saved = false;
-        try { await Store.flushForUpdate(); saved = true; } catch (e) { console.error('Desktop note save failed:', e); }
-        Bridge.call('setDesktopNoteStatus', { saved });
-      }, 750);
     }
 
     function migrateDesktopDraft(text) {
@@ -402,6 +415,7 @@ const DesktopStickySync = (function () {
     }
 
     return {
+      get acknowledgedEdit() { return desktopAckSeq; },
       syncDesktopNote,
       getDesktopNote,
       getDesktopStickyIds,

@@ -13,10 +13,13 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
+using MemoV2;
 
+#if !HOST_TESTS
 [assembly: AssemblyTitle("备忘录 安装程序")]
 [assembly: AssemblyDescription("备忘录 一键安装程序 (MemoUpdate/1)")]
 [assembly: AssemblyProduct("备忘录")]
+#endif
 
 namespace MemoInstaller
 {
@@ -201,14 +204,17 @@ namespace MemoInstaller
 
         public static string NormalizePath(string p)
         {
-            return Path.GetFullPath(p.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            return StoragePaths.Normalize(p.Trim());
         }
 
         public static void RunUpdate(InstallOptions opts)
         {
             if ((!opts.UpdateFilesOnly && opts.WaitPid <= 0) || string.IsNullOrWhiteSpace(opts.InstallDir) || !Path.IsPathRooted(opts.InstallDir))
                 throw new InvalidOperationException("缺少更新所需的进程编号或程序目录。请从备忘录设置中重新检查更新。");
-            string installDir = Path.GetFullPath(opts.InstallDir);
+            // 旧版安装器允许装在盘符根目录（如 D:\）。更新只替换已存在的程序文件，因此不套用新安装的根目录限制。
+            string installDir = Path.GetFullPath(opts.InstallDir.Trim());
+            if (!installDir.Equals(Path.GetPathRoot(installDir), StringComparison.OrdinalIgnoreCase)) installDir = installDir.TrimEnd('\\');
+            StoragePaths.RequireDirectPath(installDir);
             string targetExe = Path.Combine(installDir, Program.AppTitle + ".exe");
             if (!File.Exists(targetExe)) throw new FileNotFoundException("在指定目录中找不到要更新的备忘录程序。", targetExe);
             if (opts.UpdateFilesOnly)
@@ -278,7 +284,8 @@ namespace MemoInstaller
                 {
                     if (reg == null) return;
                     string location = Convert.ToString(reg.GetValue(locationValue));
-                    if (!string.IsNullOrWhiteSpace(location) && string.Equals(NormalizePath(location), NormalizePath(installDir), StringComparison.OrdinalIgnoreCase))
+                    if (!string.IsNullOrWhiteSpace(location) &&
+                        string.Equals(Path.GetFullPath(location.Trim()).TrimEnd('\\'), installDir.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
                         reg.SetValue(versionValue, Program.AppVersion, RegistryValueKind.String);
                 }
             }
@@ -333,9 +340,10 @@ namespace MemoInstaller
                     DirectoryInfo parentDir = new FileInfo(target).Directory;
                     while (parentDir != null)
                     {
-                        if (parentDir.Exists && (parentDir.Attributes & FileAttributes.ReparsePoint) != 0)
+                        if (parentDir.Exists && StoragePaths.IsRedirect(parentDir.FullName))
                             throw new IOException("更新目录中存在重定向路径，请手动更新：" + parentDir.FullName);
-                        if (string.Equals(NormalizePath(parentDir.FullName), NormalizePath(installDir), StringComparison.OrdinalIgnoreCase)) break;
+                        // 不用 NormalizePath：它拒绝盘符根目录，而旧版允许装在 D:\ 这类位置。
+                        if (string.Equals(parentDir.FullName.TrimEnd('\\'), installDir.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) break;
                         parentDir = parentDir.Parent;
                     }
                     if (File.Exists(target))
@@ -391,6 +399,38 @@ namespace MemoInstaller
                 Process.Start(new ProcessStartInfo(targetExe) { WorkingDirectory = installDir, UseShellExecute = true });
         }
 
+        internal static void ValidateInstall(string installDir, string dataDir)
+        {
+            StoragePaths.RequireDirectPath(installDir);
+            StoragePaths.RequireDirectPath(Path.Combine(installDir, "app", "storage.json"));
+            StoragePaths.ValidateDataLocation(installDir, dataDir);
+            if (Directory.Exists(installDir))
+            {
+                string[] entries = Directory.GetFileSystemEntries(installDir);
+                bool reinstall = File.Exists(Path.Combine(installDir, Program.AppTitle + ".exe")) &&
+                    File.Exists(Path.Combine(installDir, "app", "ui", "index.html"));
+                if (!reinstall && entries.Length != 0 &&
+                    !(entries.Length == 1 && entries[0].Equals(dataDir, StringComparison.OrdinalIgnoreCase)))
+                    throw new IOException("安装目录已有其他文件，请新建文件夹或选择原备忘录安装目录。");
+            }
+            if (!Directory.Exists(dataDir)) return;
+            string[] existing = Directory.GetFileSystemEntries(dataDir);
+            if (existing.Length == 0) return;
+            string media = Path.Combine(dataDir, "media");
+            if (existing.Length == 1 && Directory.Exists(media) && Directory.GetFileSystemEntries(media).Length == 0)
+                return;
+            string primary = Path.Combine(dataDir, "store.json");
+            string backup = Path.Combine(dataDir, "store.backup.json");
+            StoragePaths.RequireDirectPath(primary);
+            StoragePaths.RequireDirectPath(backup);
+            StoragePaths.RequireDirectPath(Path.Combine(dataDir, "window.json"));
+            StoragePaths.RequireDirectPath(Path.Combine(dataDir, StoragePaths.DesktopDraftFile));
+            List<string> owned;
+            if (!StoragePaths.IsLibrary(primary) && !StoragePaths.IsLibrary(backup) &&
+                !StoragePaths.TryListAppOwnedFiles(dataDir, out owned))
+                throw new IOException("数据目录已有其他文件，请新建空文件夹或选择原备忘录数据目录。");
+        }
+
         static void InstallFiles(InstallOptions opts, Action<int, string> report, string installDir, string targetExe)
         {
             string dataDir = NormalizePath(opts.DataDir);
@@ -399,6 +439,8 @@ namespace MemoInstaller
                 dataDir = Path.Combine(dataDir, "data");
             }
 
+            ValidateInstall(installDir, dataDir);
+            opts.DataDir = dataDir;
             EnsureWebView2(report);
 
             if (report != null) report(30, "正在准备安装目录…");
@@ -421,6 +463,7 @@ namespace MemoInstaller
                         idx++;
                         string fullDest = Path.GetFullPath(Path.Combine(installDir, entry.FullName));
                         if (!fullDest.StartsWith(installPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+                        StoragePaths.RequireDirectPath(fullDest);
 
                         if (string.IsNullOrEmpty(entry.Name))
                         {

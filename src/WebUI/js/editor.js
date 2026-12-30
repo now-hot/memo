@@ -109,7 +109,6 @@ const Editor = (function () {
       isReadOnly: () => readOnly,
       setSuppressInput: (v) => { suppressInput = v; },
       expandSectionForNode: (node) => expandCollapsedForNodeVisual(node),
-      expandAllSections: () => collapseAllSections(false),
       emitChange: () => emitChange(),
     });
     finder.init();
@@ -126,6 +125,7 @@ const Editor = (function () {
     currentNote = note;
     readOnly = !!isReadOnly;
     el.contentEditable = readOnly ? 'false' : 'true';
+    el.setAttribute('aria-readonly', String(readOnly));
     suppressInput = true;
     const tag = (Store.settings && Store.settings.newNoteStart) || 'h1';
     el.innerHTML = (html && html.trim()) ? html : ('<' + tag + '><br></' + tag + '>');
@@ -159,6 +159,7 @@ const Editor = (function () {
     }
     const clean = (html && html.trim()) ? html : '<div><br></div>';
     if (getCleanHtml() === clean) return;
+    if (finder) finder.clear();
     const prevScroll = scrollEl.scrollTop;
     suppressInput = true;
     el.innerHTML = clean;
@@ -352,8 +353,18 @@ const Editor = (function () {
 
   function syncEmptyState() {
     if (!el) return;
-    const isEmpty = !el.querySelector('img, table, hr, .att-card, .link-card')
-      && domToText(el).replace(/\u200b/g, '').trim() === '';
+    // Ignore editor controls and stop at the first meaningful text or media node.
+    function hasContent(parent) {
+      for (let node = parent.firstChild; node; node = node.nextSibling) {
+        if (node.nodeType === 3) {
+          if (/[^\s\u200b]/.test(node.nodeValue)) return true;
+        } else if (node.nodeType === 1 && !node.classList.contains('sec-fold-gutter')) {
+          if (node.matches('img, table, hr, .att-card, .link-card') || hasContent(node)) return true;
+        }
+      }
+      return false;
+    }
+    const isEmpty = !hasContent(el);
     el.classList.toggle('is-empty', isEmpty);
     if (isEmpty && el.firstElementChild) {
       const firstTag = el.firstElementChild.tagName;
@@ -367,7 +378,7 @@ const Editor = (function () {
     tagHighlightRaf = requestAnimationFrame(() => {
       tagHighlightRaf = 0;
       if (!el) return;
-      const ranges = [];
+      const highlights = new Highlight();
       const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
         acceptNode(n) {
           if (!n.nodeValue || n.nodeValue.indexOf('#') < 0) return NodeFilter.FILTER_REJECT;
@@ -390,11 +401,11 @@ const Editor = (function () {
             const rg = document.createRange();
             rg.setStart(tn, start);
             rg.setEnd(tn, end);
-            ranges.push(rg);
+            highlights.add(rg);
           } catch (e) { }
         }
       }
-      if (ranges.length) CSS.highlights.set('memo-hashtag', new Highlight(...ranges));
+      if (highlights.size) CSS.highlights.set('memo-hashtag', highlights);
       else CSS.highlights.delete('memo-hashtag');
     });
   }
@@ -755,12 +766,13 @@ const Editor = (function () {
     }
     if (selectedImg && !el.contains(selectedImg)) clearSelectedImg();
     if (finder && finder.onEditorInput) finder.onEditorInput();
-    const plainTyping = e.inputType === 'insertText' || e.inputType === 'deleteContentBackward' || e.inputType === 'insertCompositionText';
+    const plainTyping = e.inputType === 'insertText' || e.inputType === 'deleteContentBackward' ||
+      e.inputType === 'deleteContentForward' || e.inputType === 'insertCompositionText';
     if (!plainTyping || el.childElementCount !== lastChildCount) {
       refreshStructure();
     } else {
+      // The pending emitChange refreshes tags once after this burst of typing.
       syncEmptyState();
-      scheduleTagHighlights();
     }
     recalcMathDebounced();
     checkMathAtCaret();
@@ -882,7 +894,7 @@ const Editor = (function () {
       if (e.key === '[') { e.preventDefault(); indent(true); return; }
       if (e.key.toLowerCase() === 'k') { e.preventDefault(); openAddLinkDialog(); return; }
     }
-    if (mod && e.altKey && !e.shiftKey) {
+    if (mod && e.altKey && !e.shiftKey && !e.getModifierState('AltGraph')) {
       if (e.key.toLowerCase() === 't') { e.preventDefault(); insertTable(2, 2); return; }
       if (e.key === '[' || e.key === ']') {
         const sel = window.getSelection();
@@ -1917,9 +1929,8 @@ const Editor = (function () {
           const normalized = /^(https?:|mailto:)/i.test(v.url) ? v.url : ('https://' + v.url);
           try {
             const u = new URL(normalized);
-            if ((u.protocol === 'http:' || u.protocol === 'https:') && (!u.hostname || !u.hostname.includes('.'))) {
-              if (u.hostname !== 'localhost') return '请输入有效的网址（如 https://example.com）';
-            }
+            if (u.protocol !== 'mailto:' && !u.hostname.includes('.') && u.hostname !== 'localhost'
+                && !/^https?:\/\//i.test(v.url)) return '请输入有效的网址（如 https://example.com）';
           } catch (e) { return '请输入有效的网址'; }
         }
         if (v.type === 'note' && !v.noteId) return '请选择目标备忘录';
@@ -2203,13 +2214,15 @@ const Editor = (function () {
     const owner = currentNote;
     let host = url;
     try { host = new URL(url).hostname; } catch (e) { }
-    const cardId = 'lc_' + uid().slice(-8);
+    const cardId = 'lc_' + uid();
+    // Persist a usable fallback even if the app closes before the preview arrives.
+    const initialTitle = customTitle || host;
     const card = h('div', {
       class: 'link-card',
       contenteditable: 'false',
       'data-lc-id': cardId,
       'data-url': url,
-      'data-title': customTitle || '正在获取网页信息…',
+      'data-title': initialTitle,
       'data-desc': '',
       'data-host': host,
     });
@@ -2233,13 +2246,14 @@ const Editor = (function () {
       if (blk) blk.after(card, after); else el.append(card, after);
     }
     refreshStructure();
+    if (!customTitle) $('.lc-title', card).textContent = '正在获取网页信息…';
     emitChange();
 
-    let finalTitle = customTitle || host;
+    let finalTitle = initialTitle;
     let finalDesc = '';
     let finalHost = host;
     try {
-      const meta = await Bridge.call('fetchUrlMeta', { url });
+      const meta = host.includes('.') ? await Bridge.call('fetchUrlMeta', { url }) : null;
       if (meta) {
         finalTitle = customTitle || meta.title || host;
         finalDesc = meta.desc || '';
@@ -2247,30 +2261,41 @@ const Editor = (function () {
       }
     } catch (e) { }
 
-    if (el.contains(card) && owner === currentNote) {
-      card.setAttribute('data-title', finalTitle);
-      card.setAttribute('data-desc', finalDesc);
-      card.setAttribute('data-host', finalHost);
-      card.removeAttribute('data-lc-id');
-      card.innerHTML = '';
+    if (!owner || owner.deletedAt || Store.getNote(owner.id) !== owner) return;
+
+    // Undo/redo rebuilds the DOM. Resolve the original request, never a card with
+    // just the same URL, and amend its existing undo entries instead of adding one.
+    function resolveCard(root) {
+      const target = root.querySelector('.link-card[data-lc-id="' + cardId + '"]');
+      if (!target || target.getAttribute('data-url') !== url || target.getAttribute('data-title') !== initialTitle) return false;
+      target.setAttribute('data-title', finalTitle);
+      target.setAttribute('data-desc', finalDesc);
+      target.setAttribute('data-host', finalHost);
+      target.removeAttribute('data-lc-id');
+      target.replaceChildren();
+      return true;
+    }
+    function resolveHtml(html) {
+      if (!html || !html.includes(cardId)) return html;
+      const tpl = document.createElement('template');
+      tpl.innerHTML = html;
+      return resolveCard(tpl.content) ? RichCore.getCleanHtml(tpl.content) : html;
+    }
+    const savedHistory = histories.get(owner);
+    if (savedHistory) {
+      for (const entry of savedHistory.entries) entry.html = resolveHtml(entry.html);
+    }
+    if (owner === currentNote) {
+      if (readOnly || !resolveCard(el)) return;
       hydrateRichCards();
-      emitChange();
-    } else if (owner && !owner.deletedAt) {
+      if (!pendingEmitTimer && window.App) App.onEditorChange(owner, getCleanHtml());
+    } else {
       try {
-        const storedHtml = await Store.getNoteHtml(owner);
-        if (storedHtml && storedHtml.includes(cardId)) {
-          const tpl = document.createElement('template');
-          tpl.innerHTML = storedHtml;
-          const storedCard = tpl.content.querySelector('[data-lc-id="' + cardId + '"]');
-          if (storedCard) {
-            storedCard.setAttribute('data-title', finalTitle);
-            storedCard.setAttribute('data-desc', finalDesc);
-            storedCard.setAttribute('data-host', finalHost);
-            storedCard.removeAttribute('data-lc-id');
-            await Store.updateNoteHtml(owner, tpl.innerHTML, false);
-          }
-        }
-      } catch (e) { }
+        const stored = owner.locked ? await Store.getNoteHtml(owner) : owner.html;
+        if (owner === currentNote || owner.deletedAt || Store.getNote(owner.id) !== owner) return;
+        const updated = resolveHtml(stored);
+        if (updated !== stored) await Store.updateNoteHtml(owner, updated, false);
+      } catch (e) { UI.toast('无法更新网页卡片：' + e.message, { type: 'error' }); }
     }
   }
 

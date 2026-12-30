@@ -7,6 +7,8 @@ using System.IO.Compression;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace MemoV2
@@ -14,6 +16,12 @@ namespace MemoV2
     static class HostSelfTests
     {
         static int passed = 0;
+
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
         static void Assert(bool cond, string msg)
         {
@@ -27,7 +35,7 @@ namespace MemoV2
             Console.WriteLine("PASS: " + name);
         }
 
-        static int Main()
+        static int Main(string[] args)
         {
             try
             {
@@ -35,8 +43,14 @@ namespace MemoV2
                 Run("UrlMetadataFetcher SSRF protection and meta/GBK decoding", TestUrlMetadataFetcher);
                 Run("AppleNotesImporter Zip Slip defense and local asset boundary", TestAppleNotesImporter);
                 Run("StoreRepository durable save, secureBackup, and empty-store migration", TestStoreRepository);
+                Run("Rejected password saves leave the primary and recovery copies unchanged", TestSecureBackupRollback);
+                Run("Install and migration reject mixed, nested and redirected targets", delegate { TestDirectoryBoundaries(args[0]); });
+                Run("Uninstall preserves unrelated files and removes only identified library files", TestUninstall);
+                Run("Attachment writes wait across migration and failed configuration changes roll back", TestMigrationQueue);
                 Run("MediaServer data URI export for plain and encrypted images", TestMediaServer);
                 Run("DesktopNoteForm ownership keeps child controls and owned modal dialogs matched", TestDesktopNoteOwnership);
+                Run("Second launch selects a hidden main window by process and exact title", TestMainWindowTarget);
+                Run("Window position writes follow migration and preserve the final UI snapshot", TestWindowState);
                 Console.WriteLine("ALL HOST TESTS PASSED (" + passed + ")");
                 return 0;
             }
@@ -189,6 +203,178 @@ namespace MemoV2
             }
         }
 
+        const string SampleLibrary = "{\"version\":2,\"settings\":{},\"notes\":[],\"folders\":[{\"id\":\"notes\",\"system\":true}]}";
+
+        static void TestSecureBackupRollback()
+        {
+            string root = NewTempDir();
+            try
+            {
+                var repo = new StoreRepository(root, Directory.CreateDirectory(Path.Combine(root, "app")).FullName);
+                const string candidate = "{\"password\":\"candidate\"}";
+                repo.SaveStore("{\"v\":1}", false, false);
+                using (File.Open(repo.StorePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    RejectPath(() => repo.SaveStore(candidate, true, false), "first failed save must not publish the backup");
+                Assert(!File.Exists(repo.BackupPath), "no new recovery copy should survive a failed save");
+                repo.SaveStore("{\"v\":2}", false, false);
+                foreach (string path in new[] { repo.StorePath, repo.BackupPath })
+                {
+                    using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                        RejectPath(() => repo.SaveStore(candidate, true, false), "locked file must prevent password change");
+                    Assert(File.ReadAllText(repo.StorePath) == "{\"v\":2}", "primary must not change");
+                    Assert(File.ReadAllText(repo.BackupPath) == "{\"v\":1}", "previous recovery copy must be preserved");
+                    Assert(Directory.GetFiles(repo.DataDir, "*.tmp").Length == 0, "no candidate files should remain");
+                }
+                repo.SaveStore(candidate, true, false);
+                Assert(File.ReadAllText(repo.StorePath) == candidate && File.ReadAllText(repo.BackupPath) == candidate,
+                    "retry should commit both files");
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        static void RejectPath(Action operation, string message)
+        {
+            try { operation(); }
+            catch (IOException) { return; }
+            throw new Exception(message);
+        }
+
+        static void TestDirectoryBoundaries(string junction)
+        {
+            string root = NewTempDir();
+            try
+            {
+                string app = Path.Combine(root, "app");
+                Directory.CreateDirectory(app);
+                StoreRepository repo = new StoreRepository(root, app);
+                string dest = Directory.CreateDirectory(Path.Combine(root, "other")).FullName;
+                string sentinel = Path.Combine(dest, "personal.txt");
+                File.WriteAllText(sentinel, "preserve");
+                RejectPath(() => repo.MigrateDataDir(dest), "nonempty destination must not be accepted");
+                RejectPath(() => repo.MigrateDataDir(Path.Combine(repo.DataDir, "child")), "nested library must not be accepted");
+                RejectPath(() => repo.MigrateDataDir(Path.Combine(app, "child")), "program-owned target must not be accepted");
+                RejectPath(() => repo.MigrateDataDir(Path.Combine(junction, "child")), "redirected ancestor must not be accepted");
+                RejectPath(() => StoragePaths.Normalize(Path.GetPathRoot(root)), "drive root must not be accepted");
+                string install = Path.Combine(root, "install");
+                RejectPath(() => MemoInstaller.InstallEngine.ValidateInstall(install, dest), "setup must refuse mixed data folder");
+                RejectPath(() => MemoInstaller.InstallEngine.ValidateInstall(dest, install), "setup must refuse mixed program folder");
+                RejectPath(() => MemoInstaller.InstallEngine.ValidateInstall(install, Path.Combine(install, "app", "library")), "setup must refuse app subtree");
+                Assert(!Directory.Exists(Path.Combine(dest, "media")) && File.ReadAllText(sentinel) == "preserve", "validation must not mutate destination");
+                MemoInstaller.InstallEngine.ValidateInstall(install, Path.Combine(install, "data"));
+                File.WriteAllText(repo.StorePath, SampleLibrary);
+                MemoInstaller.InstallEngine.ValidateInstall(install, repo.DataDir);
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        static void TestUninstall()
+        {
+            string root = NewTempDir();
+            try
+            {
+                string app = Directory.CreateDirectory(Path.Combine(root, "app", "ui")).FullName;
+                string doc = Path.Combine(app, "index.html");
+                string legacy = Path.Combine(app, "store.json");
+                string changed = Path.Combine(app, "user.txt");
+                File.WriteAllText(doc, "owned");
+                File.WriteAllText(legacy, SampleLibrary);
+                File.WriteAllText(changed, "user-edited");
+                string hash;
+                using (SHA256 sha = SHA256.Create())
+                    hash = BitConverter.ToString(sha.ComputeHash(File.ReadAllBytes(doc))).Replace("-", "");
+                using (var manifest = new StringReader(hash + "\tapp\\ui\\index.html\n" + hash + "\tapp\\ui\\user.txt"))
+                    MemoUninstaller.Program.DeleteProgramFiles(root, manifest);
+                Assert(!File.Exists(doc) && File.Exists(legacy) && File.Exists(changed), "program cleanup must keep nested data and modified files");
+                RejectPath(() => MemoUninstaller.Program.DeleteLibrary(root, app), "unsafe legacy layout must fail closed");
+                string data = Path.Combine(root, "data");
+                string media = Directory.CreateDirectory(Path.Combine(data, "media")).FullName;
+                string primary = Path.Combine(data, "store.json");
+                string[] personal = {
+                    Path.Combine(data, "store-private.json"), Path.Combine(data, "window.json"),
+                    Path.Combine(data, "desktop-sticky-personal.txt"), Path.Combine(media, "personal.png"),
+                    Path.Combine(data, "store.backup.json")
+                };
+                foreach (string path in personal) File.WriteAllText(path, "{}");
+                File.WriteAllText(primary, "{\"version\":2,\"settings\":{},\"notes\":[],\"folders\":[]}");
+                RejectPath(() => MemoUninstaller.Program.DeleteLibrary(root, data), "unrecognized store must be preserved");
+                File.WriteAllText(primary, SampleLibrary);
+                string photo = Path.Combine(media, "20261207_130000_01020304.png");
+                string sealedPhoto = Path.Combine(media, FolderMediaFiles.SealedFileName(Path.GetFileName(photo)));
+                File.WriteAllText(photo, "ours");
+                File.WriteAllText(sealedPhoto, "ours");
+                MemoUninstaller.Program.DeleteLibrary(root, data);
+                Assert(!File.Exists(primary) && !File.Exists(photo) && !File.Exists(sealedPhoto), "only known data files removed");
+                foreach (string path in personal) Assert(File.ReadAllText(path) == "{}", "unrelated file retained: " + path);
+                string empty = Directory.CreateDirectory(Path.Combine(root, "removable")).FullName;
+                File.WriteAllText(Path.Combine(empty, "store.json"), SampleLibrary);
+                MemoUninstaller.Program.DeleteLibrary(root, empty);
+                Assert(!Directory.Exists(empty), "empty directory removed");
+                Directory.CreateDirectory(Path.Combine(empty, "media"));
+                MemoUninstaller.Program.DeleteLibrary(root, empty);
+                Assert(!Directory.Exists(empty), "no first-launch store needed for empty installation");
+
+                // 打开过但还没保存：只有 window.json、便利贴草稿和空 media，卸载应清理干净。
+                string firstRun = Directory.CreateDirectory(Path.Combine(root, "first-run", "media")).Parent.FullName;
+                File.WriteAllText(Path.Combine(firstRun, "window.json"), "{\"desktopMonitor\":\"\",\"desktopHasPos\":false}");
+                File.WriteAllText(Path.Combine(firstRun, StoragePaths.DesktopDraftFile), "draft");
+                MemoInstaller.InstallEngine.ValidateInstall(Path.Combine(root, "install"), firstRun);
+                MemoUninstaller.Program.DeleteLibrary(root, firstRun);
+                Assert(!Directory.Exists(firstRun), "first-run data folder must be removed");
+
+                // 同样的目录里只要多出一个陌生文件，就必须保留并报错。
+                string mixed = Directory.CreateDirectory(Path.Combine(root, "mixed")).FullName;
+                File.WriteAllText(Path.Combine(mixed, "window.json"), "{\"desktopMonitor\":\"\",\"desktopHasPos\":false}");
+                File.WriteAllText(Path.Combine(mixed, "notes.docx"), "mine");
+                RejectPath(() => MemoUninstaller.Program.DeleteLibrary(root, mixed), "unknown file must block deletion");
+                Assert(File.Exists(Path.Combine(mixed, "notes.docx")) && File.Exists(Path.Combine(mixed, "window.json")), "mixed folder untouched");
+                Assert(!StoragePaths.IsRedirect(mixed), "plain folder is not a redirect");
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        static void TestMigrationQueue()
+        {
+            string root = NewTempDir();
+            try
+            {
+                string app = Directory.CreateDirectory(Path.Combine(root, "app")).FullName;
+                string target = Path.Combine(root, "new-data");
+                var repo = new StoreRepository(root, app);
+                string originalMedia = repo.MediaDir;
+                var server = new MediaServer(new FolderMediaFiles(), () => repo.MediaDir);
+                repo.SaveStore(SampleLibrary, false, false);
+                File.WriteAllText(Path.Combine(originalMedia, "personal.txt"), "private");
+                using (var started = new ManualResetEventSlim(false))
+                using (var resume = new ManualResetEventSlim(false))
+                {
+                    var before = repo.RunWriteAsync(delegate {
+                        started.Set();
+                        Assert(resume.Wait(5000), "test gate release");
+                        return server.SaveImageBase64("png", "AQID", false, false);
+                    });
+                    Assert(started.Wait(5000), "first writer started");
+                    var migrate = repo.RunWriteAsync(() => repo.MigrateDataDir(target));
+                    var after = repo.RunWriteAsync(() => server.SaveFileBase64("after.txt", "AQID", false));
+                    Assert(!migrate.IsCompleted && !after.IsCompleted, "queued operations must wait");
+                    resume.Set();
+                    Assert(Task.WaitAll(new Task[] { before, migrate, after }, 10000), "queued operations must finish");
+                    string first = (string)before.Result["fileName"];
+                    string second = (string)after.Result["fileName"];
+                    Assert(File.Exists(Path.Combine(originalMedia, first)) && File.Exists(Path.Combine(repo.MediaDir, first)), "in-flight image copied");
+                    Assert(!File.Exists(Path.Combine(originalMedia, second)) && File.Exists(Path.Combine(repo.MediaDir, second)), "later attachment saved in new directory only");
+                    Assert(!File.Exists(Path.Combine(repo.MediaDir, "personal.txt")) && File.Exists(Path.Combine(originalMedia, "personal.txt")), "unrelated files left in place");
+                }
+                Assert(new StoreRepository(root, app).DataDir == target, "portable restart uses new location");
+                string blocked = Path.Combine(root, "blocked");
+                string cfg = Path.Combine(app, "storage.json");
+                using (FileStream hold = File.Open(cfg, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    RejectPath(() => repo.MigrateDataDir(blocked), "migration must fail on configuration write error");
+                Assert(repo.DataDir == target && new StoreRepository(root, app).DataDir == target, "failure preserves original configuration");
+                Assert(Directory.GetFileSystemEntries(blocked).Length == 0, "only newly copied files removed after failure");
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
         static void TestMediaServer()
         {
             string dir = NewTempDir();
@@ -274,6 +460,77 @@ namespace MemoV2
                 Assert(DesktopNoteForm.IsSameOrOwnedWindow(stickyHandle, nestedHandle), "nested owned prompt must match");
                 Assert(!DesktopNoteForm.IsSameOrOwnedWindow(stickyHandle, otherHandle), "unrelated window must not match");
                 Assert(!DesktopNoteForm.IsSameOrOwnedWindow(stickyHandle, IntPtr.Zero), "zero handle must not match");
+            }
+        }
+
+        static void TestMainWindowTarget()
+        {
+            using (var process = System.Diagnostics.Process.GetCurrentProcess())
+            using (var form = new Form { ShowInTaskbar = false, Text = Program.AppTitle })
+            {
+                uint pid = (uint)process.Id;
+                Assert(!form.Visible && Program.IsMainWindow(form.Handle, pid), "hidden main window must be found");
+                Assert(!Program.IsMainWindow(form.Handle, pid + 1), "must ignore windows from another process");
+                form.Text += " - another window";
+                Assert(!Program.IsMainWindow(form.Handle, pid), "must not match a title prefix");
+            }
+            // 系统对话框（#32770）标题同为“备忘录”时不能当成主窗口。
+            using (var process = System.Diagnostics.Process.GetCurrentProcess())
+            {
+                uint pid = (uint)process.Id;
+                IntPtr dialog = IntPtr.Zero;
+                var t = new System.Threading.Thread(() => MessageBox.Show("test", Program.AppTitle));
+                t.SetApartmentState(System.Threading.ApartmentState.STA);
+                t.IsBackground = true;
+                t.Start();
+                for (int i = 0; i < 100 && dialog == IntPtr.Zero; i++)
+                {
+                    System.Threading.Thread.Sleep(30);
+                    dialog = FindWindow("#32770", Program.AppTitle);
+                }
+                Assert(dialog != IntPtr.Zero, "test dialog should appear");
+                Assert(!Program.IsMainWindow(dialog, pid), "message box with the app title must not match");
+                PostMessage(dialog, 0x0010, IntPtr.Zero, IntPtr.Zero);
+                t.Join(2000);
+            }
+        }
+
+        static void TestWindowState()
+        {
+            string root = NewTempDir();
+            string target = NewTempDir();
+            try
+            {
+                string app = Directory.CreateDirectory(Path.Combine(root, "app")).FullName;
+                var repo = new StoreRepository(root, app);
+                using (var form = new Form { Size = new Size(960, 640) })
+                {
+                    var layout = new DesktopNoteLayout { Width = 401 };
+                    repo.SaveWindowBounds(form, layout);
+                    layout.Width = 402;
+                    repo.SaveWindowBounds(form, layout);
+                    layout.Width = 403;
+                    repo.MigrateDataDir(target);
+                    var restored = new DesktopNoteLayout();
+                    Assert(System.Threading.SpinWait.SpinUntil(delegate {
+                        if (!File.Exists(repo.WinStatePath)) return false;
+                        repo.RestoreWindowBounds(form, restored);
+                        return restored.Width == 402;
+                    }, 4000), "last queued snapshot must be saved in the active directory");
+                    repo.SaveWindowBounds(form, layout);
+                    layout.Width = 404;
+                    repo.SaveWindowBounds(form, layout, true);
+                    repo.RestoreWindowBounds(form, restored);
+                    Assert(restored.Width == 404, "final flush must be immediately visible");
+                    System.Threading.Thread.Sleep(350);
+                    repo.RestoreWindowBounds(form, restored);
+                    Assert(restored.Width == 404, "a stale deferred write must not replace the final flush");
+                }
+            }
+            finally
+            {
+                try { Directory.Delete(root, true); } catch { }
+                try { Directory.Delete(target, true); } catch { }
             }
         }
     }

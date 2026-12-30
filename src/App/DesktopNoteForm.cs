@@ -231,6 +231,7 @@ namespace MemoV2
             };
             core.ProcessFailed += delegate(object sender, CoreWebView2ProcessFailedEventArgs e) {
                 pageReady = false;
+                if (PageGone != null) PageGone();
                 if (!IsDisposed && view.CoreWebView2 != null)
                 {
                     try { view.CoreWebView2.Reload(); } catch { }
@@ -337,6 +338,16 @@ namespace MemoV2
             if (!string.IsNullOrEmpty(messageJson)) Post(messageJson);
         }
 
+        // 渲染进程退出时通知宿主，避免宿主一直等待已经不会到来的 closePrepared。
+        public event Action PageGone;
+
+        public bool PrepareClose(int request)
+        {
+            if (!pageReady || IsDisposed || view.CoreWebView2 == null) return false;
+            Post(json.Serialize(new { type = "prepareClose", request = request }));
+            return true;
+        }
+
         void UpdateEdgeTooltip()
         {
             string label = string.IsNullOrEmpty(noteTitle) ? "桌面便利贴" : noteTitle;
@@ -379,9 +390,9 @@ namespace MemoV2
             Post(message);
         }
 
-        public void SetSaveStatus(bool saved)
+        public void SetSaveStatus(bool saved, int seq, string noteId)
         {
-            Post(json.Serialize(new Dictionary<string, object> { { "type", "status" }, { "saved", saved } }));
+            Post(json.Serialize(new { type = "status", saved, seq, noteId }));
         }
 
         public void SetTheme(bool darkTheme, string style = null, string accent = null)

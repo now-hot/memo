@@ -51,6 +51,7 @@
   let composing = false;
   let suppressInput = false;
   let statusTimer = 0;
+  let deferredStatus = null;
   let sendTimer = 0;
   let drawerSearchTimer = 0;
   let fmtRaf = 0;
@@ -58,6 +59,9 @@
   let pendingGroupType = null;
   let pendingSkipHistory = false;
   let editSeq = 0;
+  let pendingEditSeq = 0;
+  let closingRequest = null;
+  let readingImages = 0;
   let lastSentHtml = '';
   let pendingFocusNew = false;
   let allNotes = [];
@@ -264,9 +268,15 @@
   function postLatestHtml(precomputedHtml) {
     if (!editable) return;
     const html = precomputedHtml != null ? precomputedHtml : getCleanHtml();
-    if (html === lastSentHtml && currentNoteId) return;
+    const delayed = deferredStatus;
+    deferredStatus = null;
+    if (html === lastSentHtml && currentNoteId) {
+      if (delayed) onStatus(delayed);
+      return;
+    }
     lastSentHtml = html;
     const seq = ++editSeq;
+    pendingEditSeq = seq;
     clearTimeout(statusTimer);
     statusEl.classList.remove('fade', 'error');
     statusEl.textContent = '保存中…';
@@ -332,6 +342,7 @@
 
     const incoming = n.html || '';
     const ackSeq = typeof n.ackSeq === 'number' ? n.ackSeq : -1;
+    if (ackSeq === pendingEditSeq || (switchedNote && prevNoteId !== null)) pendingEditSeq = 0;
     const localEditInFlight = !switchedNote && (sendTimer || ackSeq < editSeq) && document.activeElement === ed;
 
     applyColor(n.color || 'auto');
@@ -340,6 +351,8 @@
     const lockedBlocked = !!m.sealed || !!n.lockedBlocked;
     lockedOut = lockedBlocked;
     editable = !lockedBlocked && n.editable !== false;
+    // 只读状态下无法再发送编辑，未确认的编号不能继续阻止退出。
+    if (!editable) pendingEditSeq = 0;
     ed.contentEditable = editable ? 'true' : 'false';
     ed.classList.toggle('readonly', !editable);
     lockState.hidden = !lockedBlocked;
@@ -357,6 +370,10 @@
           resetHistory(getCleanHtml());
         }
       } else if (switchedNote) {
+        clearTimeout(statusTimer);
+        deferredStatus = null;
+        statusEl.textContent = '';
+        statusEl.classList.remove('error');
         clearTimeout(sendTimer);
         sendTimer = 0;
         pendingGroupType = null;
@@ -386,7 +403,11 @@
     updateUndoBtn();
   }
 
-  function onStatus(saved) {
+  function onStatus(m) {
+    if (m.seq !== editSeq || (m.noteId || null) !== currentNoteId) return;
+    if (sendTimer) { deferredStatus = m; return; }
+    const saved = !!m.saved;
+    if (saved) pendingEditSeq = 0;
     clearTimeout(statusTimer);
     statusEl.classList.remove('fade');
     statusEl.classList.toggle('error', !saved);
@@ -656,7 +677,10 @@
       statusEl.textContent = '正在插入图片…';
       post({ type: 'pasteImage', reqId, noteId, base64, ext });
     };
-    reader.readAsDataURL(file);
+    readingImages++;
+    reader.onloadend = () => { readingImages--; };
+    try { reader.readAsDataURL(file); }
+    catch (e) { readingImages--; UI.toast('图片读取失败'); }
   }
 
   function onImageSaved(m) {
@@ -1123,7 +1147,29 @@
         if (m.accent) document.documentElement.setAttribute('data-accent', String(m.accent));
       }
       else if (m.type === 'state') onState(m);
-      else if (m.type === 'status') onStatus(!!m.saved);
+      else if (m.type === 'status') onStatus(m);
+      else if (m.type === 'prepareClose') {
+        if (composing || readingImages || pendingImageSaves.size) {
+          UI.toast('便利贴仍在输入或插入图片，请完成后再退出。');
+          post({ type: 'closePrepared', request: m.request, ok: false });
+          return;
+        }
+        closingRequest = m.request;
+        document.body.inert = true;
+        const unconfirmed = pendingEditSeq;
+        flushPendingEdit();
+        // 主窗口重载或上次保存失败时，旧序号不会再被确认。用新序号重发当前内容一次。
+        if (unconfirmed && pendingEditSeq === unconfirmed && editable) {
+          lastSentHtml = null;
+          postLatestHtml();
+        }
+        // WebView preserves ordering: editHtml reaches the host before closePrepared.
+        post({ type: 'closePrepared', request: m.request, ok: true, stickySeq: pendingEditSeq });
+      }
+      else if (m.type === 'cancelCloseSave' && closingRequest === m.request) {
+        closingRequest = null;
+        document.body.inert = false;
+      }
       else if (m.type === 'imageSaved') onImageSaved(m);
       else if (m.type === 'copyImageResult') onCopyImageResult(m);
       else if (m.type === 'toast' && m.message) UI.toast(String(m.message));

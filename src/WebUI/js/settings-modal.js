@@ -20,16 +20,19 @@ const SettingsModal = (function () {
           if (!v.oldPw || !v.new1) return '请填写完整密码';
           if (v.new1 !== v.new2) return '两次输入的新密码不一致';
           try {
-            await Store.changePassword(v.oldPw, v.new1, v.hint);
+            v.warning = (await Store.changePassword(v.oldPw, v.new1, v.hint)).warning;
             return null;
           } catch (e) {
-            oldInp.focus();
-            oldInp.select();
-            return '当前密码验证失败，请重试';
+            if (e.code === 'PASSWORD_INVALID') {
+              oldInp.focus();
+              oldInp.select();
+            }
+            return e.message || '更改密码失败，请重试';
           }
         },
       });
-      if (res) UI.toast('密码已成功更新');
+      if (res && res.warning) UI.toast(res.warning, { type: 'error' });
+      else if (res) UI.toast('密码已成功更新');
     }
 
     async function open() {

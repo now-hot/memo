@@ -7,7 +7,6 @@ using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -44,7 +43,6 @@ namespace MemoV2
         readonly FolderMediaFiles folderMedia = new FolderMediaFiles();
         readonly MediaServer mediaServer;
         readonly AppleNotesImporter importer;
-        readonly SemaphoreSlim writeGate = new SemaphoreSlim(1, 1);
 
         readonly WebView2 webView;
         readonly NotifyIcon trayIcon;
@@ -61,6 +59,9 @@ namespace MemoV2
         bool updateBusy;
         bool updateStarted;
         bool awaitingCloseSave;
+        bool awaitingDesktopFlush;
+        bool forcedExit;
+        int closeSaveRequest;
         bool closeSaveComplete;
         ReleaseUpdate pendingUpdate;
         string updateInstaller;
@@ -186,6 +187,7 @@ namespace MemoV2
             }
             if (m.Msg == Program.WM_GRACEFUL_EXIT)
             {
+                forcedExit = true;
                 ExitApplication();
                 return;
             }
@@ -206,12 +208,42 @@ namespace MemoV2
             if (!this.Visible) this.Show();
             if (this.WindowState == FormWindowState.Minimized) this.WindowState = FormWindowState.Normal;
             this.Activate();
+            if (this.Enabled && Form.ActiveForm != this) Program.SetForegroundWindow(this.Handle);
         }
 
         void ExitApplication()
         {
             this.allowRealExit = true;
             this.Close();
+        }
+
+        void CancelCloseSave(bool restoreMain = true)
+        {
+            closeSaveTimeout.Stop();
+            awaitingCloseSave = awaitingDesktopFlush = closeSaveComplete = false;
+            allowRealExit = draftExitConfirmed = forcedExit = false;
+            // Either WebView may already be unavailable; still release the other one.
+            try
+            {
+                if (desktopNote != null)
+                    desktopNote.PostRawMessage(NewJson().Serialize(new { type = "cancelCloseSave", request = closeSaveRequest }));
+            }
+            catch (InvalidOperationException) { }
+            catch (COMException) { }
+            try { if (uiReady) SendHostEvent("cancelCloseSave", new { request = closeSaveRequest }); }
+            catch (InvalidOperationException) { }
+            catch (COMException) { }
+            if (restoreMain) RestoreMainWindow();
+        }
+
+        // 便利贴渲染进程崩溃或被关闭时，不再等它的 closePrepared 回复，直接继续保存主窗口。
+        void OnDesktopNoteGone()
+        {
+            if (!awaitingCloseSave || !awaitingDesktopFlush) return;
+            awaitingDesktopFlush = false;
+            try { SendHostEvent("beforeClose", new { request = closeSaveRequest }); }
+            catch (InvalidOperationException) { CancelCloseSave(); }
+            catch (COMException) { CancelCloseSave(); }
         }
 
         void OnCloseSaveTimeout(object sender, EventArgs e)
@@ -235,12 +267,7 @@ namespace MemoV2
                 closeSaveComplete = true;
                 ExitApplication();
             }
-            else
-            {
-                allowRealExit = false;
-                draftExitConfirmed = false;
-                RestoreMainWindow();
-            }
+            else CancelCloseSave();
         }
 
         void ApplyQuickNoteHotkey(string spec)
@@ -290,7 +317,7 @@ namespace MemoV2
             this.quickForm.PopupAtCorner();
         }
 
-        void SendHostEvent(string eventName, Dictionary<string, object> data)
+        void SendHostEvent(string eventName, object data)
         {
             if (this.IsDisposed || this.webView.CoreWebView2 == null) return;
             Dictionary<string, object> ev = new Dictionary<string, object>();
@@ -319,6 +346,7 @@ namespace MemoV2
             {
                 desktopNote.Dispose();
                 desktopNote = null;
+                OnDesktopNoteGone();
                 return;
             }
             if (webEnv == null) throw new IOException("界面引擎尚未就绪，请稍后再试。");
@@ -340,6 +368,18 @@ namespace MemoV2
                 core.Navigate(DesktopNoteForm.PageUrl);
             }, delegate(Dictionary<string, object> msg) {
                 string type = msg.ContainsKey("type") ? Convert.ToString(msg["type"]) : "";
+                if (type == "closePrepared")
+                {
+                    if (!awaitingCloseSave || !awaitingDesktopFlush || !msg.ContainsKey("request") ||
+                        Convert.ToInt32(msg["request"]) != closeSaveRequest) return;
+                    awaitingDesktopFlush = false;
+                    bool stickyOk = msg.ContainsKey("ok") && Convert.ToBoolean(msg["ok"]);
+                    // 关机或安装器请求退出时不能被便利贴挡住：跳过便利贴，继续保存主窗口内容。
+                    if (stickyOk) SendHostEvent("beforeClose", msg);
+                    else if (Environment.HasShutdownStarted || forcedExit) SendHostEvent("beforeClose", new { request = closeSaveRequest });
+                    else CancelCloseSave(false);
+                    return;
+                }
                 if (type == "openExternal")
                 {
                     if (msg.ContainsKey("url")) OpenSafeExternalUrl(Convert.ToString(msg["url"]));
@@ -355,6 +395,7 @@ namespace MemoV2
             });
             try
             {
+                form.PageGone += delegate { if (desktopNote == form) BeginInvoke(new Action(OnDesktopNoteGone)); };
                 form.SetTheme(darkTheme, themeStyle, themeAccent);
                 form.Present(desktopLayout, desktopPinned);
                 desktopNote = form;
@@ -439,21 +480,13 @@ namespace MemoV2
             {
                 bool unresponsive = e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive;
                 bool saveInterrupted = awaitingCloseSave;
-                if (saveInterrupted)
-                {
-                    closeSaveTimeout.Stop();
-                    awaitingCloseSave = false;
-                    closeSaveComplete = false;
-                    allowRealExit = false;
-                    draftExitConfirmed = false;
-                    RestoreMainWindow();
-                }
                 // An unresponsive renderer may recover and still acknowledge the pending save.
                 if (!unresponsive)
                 {
                     uiReady = false;
                     if (quickForm != null && !quickForm.IsDisposed) quickForm.FinishSave(false);
                 }
+                if (saveInterrupted) CancelCloseSave();
                 DialogResult retry = MessageBox.Show(
                     (saveInterrupted ? "尚未确认笔记已保存，已取消退出。\r\n" : "") +
                     (unresponsive ? "备忘录界面暂时无响应。" : "备忘录界面意外中断。") +
@@ -554,7 +587,7 @@ namespace MemoV2
                 case "loadStore":
                 {
                     bool backup = p.ContainsKey("backup") && Convert.ToBoolean(p["backup"]);
-                    return await Task.Run(delegate { return storeRepo.LoadStore(backup); });
+                    return await storeRepo.RunWriteAsync(delegate { return storeRepo.LoadStore(backup); });
                 }
 
                 case "saveStore":
@@ -562,12 +595,7 @@ namespace MemoV2
                     string content = p.ContainsKey("json") ? Convert.ToString(p["json"]) : "";
                     bool secureBackup = p.ContainsKey("secureBackup") && Convert.ToBoolean(p["secureBackup"]);
                     bool preserveBackup = p.ContainsKey("preserveBackup") && Convert.ToBoolean(p["preserveBackup"]);
-                    await writeGate.WaitAsync();
-                    try
-                    {
-                        return await Task.Run(delegate { return storeRepo.SaveStore(content, secureBackup, preserveBackup); });
-                    }
-                    finally { writeGate.Release(); }
+                    return await storeRepo.RunWriteAsync(delegate { return storeRepo.SaveStore(content, secureBackup, preserveBackup); });
                 }
 
                 case "saveMedia":
@@ -576,7 +604,7 @@ namespace MemoV2
                     string b64 = p.ContainsKey("base64") ? Convert.ToString(p["base64"]) : "";
                     bool sketch = p.ContainsKey("sketch") && Convert.ToBoolean(p["sketch"]);
                     bool priv = IsPrivateMedia(p);
-                    return await Task.Run(delegate { return mediaServer.SaveImageBase64(ext, b64, sketch, priv); });
+                    return await storeRepo.RunWriteAsync(delegate { return mediaServer.SaveImageBase64(ext, b64, sketch, priv); });
                 }
 
                 case "saveFile":
@@ -584,7 +612,7 @@ namespace MemoV2
                     string origName = p.ContainsKey("origName") ? Convert.ToString(p["origName"]) : "attachment.bin";
                     string b64 = p.ContainsKey("base64") ? Convert.ToString(p["base64"]) : "";
                     bool priv = IsPrivateMedia(p);
-                    return await Task.Run(delegate { return mediaServer.SaveFileBase64(origName, b64, priv); });
+                    return await storeRepo.RunWriteAsync(delegate { return mediaServer.SaveFileBase64(origName, b64, priv); });
                 }
 
                 case "folderMediaSession":
@@ -594,9 +622,9 @@ namespace MemoV2
                 case "prepareFolderMedia":
                 {
                     List<string> names = ExtractStringList(p, "names");
-                    string dir = storeRepo.MediaDir;
-                    bool hasPlain = await Task.Run(delegate
+                    bool hasPlain = await storeRepo.RunWriteAsync(delegate
                     {
+                        string dir = storeRepo.MediaDir;
                         foreach (string name in names)
                         {
                             if (File.Exists(FolderMediaFiles.PlainPath(dir, name))) return true;
@@ -605,8 +633,9 @@ namespace MemoV2
                     });
                     if (hasPlain && webView.CoreWebView2 != null)
                         await webView.CoreWebView2.Profile.ClearBrowsingDataAsync(CoreWebView2BrowsingDataKinds.DiskCache);
-                    await Task.Run(delegate
+                    await storeRepo.RunWriteAsync(delegate
                     {
+                        string dir = storeRepo.MediaDir;
                         foreach (string name in names) folderMedia.Prepare(dir, name);
                     });
                     return null;
@@ -616,9 +645,9 @@ namespace MemoV2
                 {
                     List<string> publicNames = ExtractStringList(p, "publicNames");
                     List<string> privateNames = ExtractStringList(p, "names");
-                    string dir = storeRepo.MediaDir;
-                    await Task.Run(delegate
+                    await storeRepo.RunWriteAsync(delegate
                     {
+                        string dir = storeRepo.MediaDir;
                         foreach (string name in publicNames) folderMedia.FinishPublic(dir, name);
                         foreach (string name in privateNames) folderMedia.FinishPrivate(dir, name);
                     });
@@ -636,8 +665,7 @@ namespace MemoV2
                     List<string> keepNames = ExtractStringList(p, "keepNames");
                     bool force = p.ContainsKey("force") && Convert.ToBoolean(p["force"]);
                     TimeSpan grace = force ? TimeSpan.Zero : TimeSpan.FromHours(24);
-                    string dir = storeRepo.MediaDir;
-                    return await Task.Run(delegate { return folderMedia.CleanupOrphans(dir, keepNames, grace); });
+                    return await storeRepo.RunWriteAsync(delegate { return folderMedia.CleanupOrphans(storeRepo.MediaDir, keepNames, grace); });
                 }
 
                 case "pickImages":
@@ -739,11 +767,14 @@ namespace MemoV2
                     return null;
 
                 case "setDesktopNoteStatus":
-                    if (desktopNote != null) desktopNote.SetSaveStatus(p.ContainsKey("saved") && Convert.ToBoolean(p["saved"]));
+                    if (desktopNote != null)
+                        desktopNote.SetSaveStatus(p.ContainsKey("saved") && Convert.ToBoolean(p["saved"]),
+                            p.ContainsKey("seq") ? Convert.ToInt32(p["seq"]) : 0,
+                            p.ContainsKey("noteId") ? p["noteId"] as string : null);
                     return null;
 
                 case "retireDesktopDraft":
-                    await Task.Run(delegate { storeRepo.RetireLegacyDesktopDraft(); });
+                    await storeRepo.RunWriteAsync(delegate { storeRepo.RetireLegacyDesktopDraft(); });
                     return null;
 
                 case "setTrayConfig":
@@ -764,14 +795,14 @@ namespace MemoV2
 
                 case "finishCloseSave":
                 {
-                    if (awaitingCloseSave)
+                    if (awaitingCloseSave && !awaitingDesktopFlush && p.ContainsKey("request") && Convert.ToInt32(p["request"]) == closeSaveRequest)
                     {
                         closeSaveTimeout.Stop();
                         awaitingCloseSave = false;
                         closeSaveComplete = p.ContainsKey("ok") && Convert.ToBoolean(p["ok"]) &&
                             p.ContainsKey("sequence") && Convert.ToInt32(p["sequence"]) == quickNoteSequence;
                         if (closeSaveComplete) BeginInvoke(new Action(ExitApplication));
-                        else { allowRealExit = false; draftExitConfirmed = false; RestoreMainWindow(); }
+                        else CancelCloseSave();
                     }
                     return null;
                 }
@@ -889,7 +920,7 @@ namespace MemoV2
                 if (dlg.ShowDialog(this) == DialogResult.OK) selected = dlg.FileNames;
             }
             if (selected == null || selected.Length == 0) return new List<Dictionary<string, object>>();
-            return await Task.Run(delegate
+            return await storeRepo.RunWriteAsync(delegate
             {
                 List<Dictionary<string, object>> list = new List<Dictionary<string, object>>();
                 foreach (string src in selected)
@@ -911,7 +942,7 @@ namespace MemoV2
                 if (dlg.ShowDialog(this) == DialogResult.OK) selected = dlg.FileNames;
             }
             if (selected == null || selected.Length == 0) return new List<Dictionary<string, object>>();
-            return await Task.Run(delegate
+            return await storeRepo.RunWriteAsync(delegate
             {
                 List<Dictionary<string, object>> list = new List<Dictionary<string, object>>();
                 foreach (string src in selected)
@@ -1103,7 +1134,7 @@ namespace MemoV2
                     if (dlg.ShowDialog(this) == DialogResult.OK) picked = dlg.FileName;
                 }
                 if (string.IsNullOrEmpty(picked)) return new List<Dictionary<string, object>>();
-                return await Task.Run(delegate { return importer.ImportZip(picked, privateMedia); });
+                return await storeRepo.RunWriteAsync(delegate { return importer.ImportZip(picked, privateMedia); });
             }
             if (string.Equals(mode, "folder", StringComparison.OrdinalIgnoreCase))
             {
@@ -1115,7 +1146,7 @@ namespace MemoV2
                         picked = dlg.SelectedPath;
                 }
                 if (string.IsNullOrEmpty(picked)) return new List<Dictionary<string, object>>();
-                return await Task.Run(delegate { return importer.ImportFolder(picked, privateMedia); });
+                return await storeRepo.RunWriteAsync(delegate { return importer.ImportFolder(picked, privateMedia); });
             }
             string[] pickedFiles = null;
             using (OpenFileDialog dlg = new OpenFileDialog())
@@ -1126,7 +1157,7 @@ namespace MemoV2
                 if (dlg.ShowDialog(this) == DialogResult.OK) pickedFiles = dlg.FileNames;
             }
             if (pickedFiles == null || pickedFiles.Length == 0) return new List<Dictionary<string, object>>();
-            return await Task.Run(delegate { return importer.ImportFiles(pickedFiles, privateMedia); });
+            return await storeRepo.RunWriteAsync(delegate { return importer.ImportFiles(pickedFiles, privateMedia); });
         }
 
         async Task<object> CmdExportFileAsync(Dictionary<string, object> p)
@@ -1178,12 +1209,7 @@ namespace MemoV2
                 }
             }
 
-            await writeGate.WaitAsync();
-            try
-            {
-                await Task.Run(delegate { storeRepo.MigrateDataDir(newDir); });
-            }
-            finally { writeGate.Release(); }
+            await storeRepo.RunWriteAsync(delegate { storeRepo.MigrateDataDir(newDir); });
 
             res["changed"] = true;
             res["dataPath"] = storeRepo.DataDir;
@@ -1283,10 +1309,10 @@ namespace MemoV2
 
         void OnFormClosingHandler(object sender, FormClosingEventArgs e)
         {
-            storeRepo.SaveWindowBounds(this, desktopLayout);
             if (e.CloseReason == CloseReason.UserClosing && this.closeToTray && !this.allowRealExit)
             {
                 e.Cancel = true;
+                storeRepo.SaveWindowBounds(this, desktopLayout);
                 this.Hide();
                 return;
             }
@@ -1313,10 +1339,14 @@ namespace MemoV2
                 {
                     awaitingCloseSave = true;
                     closeSaveTimeout.Start();
-                    SendHostEvent("beforeClose", null);
+                    ++closeSaveRequest;
+                    // The sticky WebView can still have a debounced edit when the tray requests exit.
+                    awaitingDesktopFlush = desktopNote != null && desktopNote.PrepareClose(closeSaveRequest);
+                    if (!awaitingDesktopFlush) SendHostEvent("beforeClose", new { request = closeSaveRequest });
                 }
                 return;
             }
+            storeRepo.SaveWindowBounds(this, desktopLayout, true);
             closeSaveTimeout.Stop();
             if (this.hotkeyRegistered)
             {
@@ -1336,7 +1366,6 @@ namespace MemoV2
             if (disposing)
             {
                 closeSaveTimeout.Dispose();
-                writeGate.Dispose();
             }
             base.Dispose(disposing);
         }

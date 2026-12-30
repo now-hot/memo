@@ -90,7 +90,7 @@
         <button type="button" class="find-opt-btn" id="find-opt-case" aria-pressed="false" data-tip="区分大小写">Aa</button>
         <button type="button" class="find-opt-btn" id="find-opt-word" aria-pressed="false" data-tip="全词匹配">W</button>
         <button type="button" class="find-opt-btn" id="find-opt-regex" aria-pressed="false" data-tip="正则表达式">.*</button>
-        <span id="find-count" class="muted find-count"></span>
+        <span id="find-count" class="muted find-count" role="status" aria-live="polite"></span>
         <button class="tb-btn small" id="find-prev" aria-label="上一个" data-tip="上一个 (Shift+Enter / Shift+F3)"></button>
         <button class="tb-btn small" id="find-next" aria-label="下一个" data-tip="下一个 (Enter / F3)"></button>
         <button class="link-btn" id="find-toggle-replace">替换</button>
@@ -112,7 +112,7 @@
             <button class="pill-btn danger" id="btn-perm-delete">永久删除</button>
           </div>
         </div>
-        <div id="editor" class="editor" contenteditable="true" spellcheck="false"></div>
+        <div id="editor" class="editor" contenteditable="true" role="textbox" aria-label="备忘录正文" aria-multiline="true" spellcheck="false"></div>
         <div id="note-backlinks" class="note-backlinks" hidden></div>
         <div class="editor-tail" id="editor-tail"></div>
       </div>

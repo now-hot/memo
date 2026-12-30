@@ -46,7 +46,7 @@ namespace MemoV2
 
         public static bool IsValidMediaName(string name)
         {
-            return Regex.IsMatch(name ?? "", @"\A(?:sketch_)?[0-9]{8}_[0-9]{6}_[a-fA-F0-9]{8}\.[a-zA-Z0-9]+\z");
+            return Regex.IsMatch(name ?? "", StoragePaths.MediaNamePattern);
         }
 
         public static string PlainPath(string directory, string name)
@@ -225,11 +225,7 @@ namespace MemoV2
                 foreach (string file in Directory.GetFiles(directory))
                 {
                     string fn = Path.GetFileName(file);
-                    bool isPlain = IsValidMediaName(fn);
-                    bool isSealed = Regex.IsMatch(fn, @"\A[a-f0-9]{64}\.memoenc\z", RegexOptions.IgnoreCase);
-                    if (!isPlain && !isSealed) continue;
-                    if (isPlain && keepPlain.Contains(fn)) continue;
-                    if (isSealed && keepSealed.Contains(fn)) continue;
+                    if (!StoragePaths.IsMediaFile(fn) || keepPlain.Contains(fn) || keepSealed.Contains(fn)) continue;
 
                     try
                     {

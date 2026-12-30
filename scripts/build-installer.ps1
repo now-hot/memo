@@ -35,22 +35,36 @@ Invoke-CompileMainApp $repoRoot $stageMainExe
 
 # 3. Compile Uninstall.exe
 $uninstExe = Join-Path $stageDir 'Uninstall.exe'
+$pathsCs = Join-Path $repoRoot 'src\App\StoragePaths.cs'
+# Embed the exact staged files so even a custom install folder can be cleaned non-recursively.
+$manifest = Join-Path $distDir '_program-files.txt'
+$entries = Get-ChildItem -LiteralPath $stageDir -Recurse -File | Sort-Object FullName | ForEach-Object {
+    $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+    $hash + "`t" + $_.FullName.Substring($stageDir.Length + 1)
+}
+[IO.File]::WriteAllLines($manifest, [string[]]$entries, (New-Object System.Text.UTF8Encoding $false))
 $uninstArgs = @(
     '/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/codepage:65001',
     "/win32icon:$icoPath",
     "/out:$uninstExe",
+    "/resource:$manifest,program-files.txt",
     '/r:System.Windows.Forms.dll',
     '/r:System.Drawing.dll',
     '/r:System.Core.dll',
+    '/r:System.Web.Extensions.dll',
+    $pathsCs,
     $verCs,
     (Join-Path $repoRoot 'src\Installer\Uninstall.cs')
 )
-& $csc @uninstArgs
-if ($LASTEXITCODE -ne 0) { throw "Uninstall.exe compile failed with exit code $LASTEXITCODE" }
+try {
+    & $csc @uninstArgs
+    if ($LASTEXITCODE -ne 0) { throw "Uninstall.exe compile failed with exit code $LASTEXITCODE" }
+} finally {
+    Remove-Item -LiteralPath $manifest -Force -ErrorAction SilentlyContinue
+}
 
 # 4. Create Portable ZIP & embedded payload.zip (ASCII-safe release filenames for GitHub Releases)
-Get-ChildItem $distDir -Filter '*Setup*.exe' -ErrorAction SilentlyContinue | Remove-Item -Force
-Get-ChildItem $distDir -Filter '*Portable*.zip' -ErrorAction SilentlyContinue | Remove-Item -Force
+# Overwrite only the requested version. Other releases in dist may be the user's only copy.
 $portableZip = Join-Path $distDir ("Memo-Windows-Portable-v{0}.zip" -f $semVer)
 $payloadZip  = Join-Path $distDir '_payload.zip'
 Remove-Item $payloadZip -Force -ErrorAction SilentlyContinue
@@ -69,6 +83,8 @@ $setupArgs = @(
     '/r:System.Core.dll',
     '/r:System.IO.Compression.dll',
     '/r:System.IO.Compression.FileSystem.dll',
+    '/r:System.Web.Extensions.dll',
+    $pathsCs,
     $verCs,
     (Join-Path $repoRoot 'src\Installer\Setup.cs')
 )

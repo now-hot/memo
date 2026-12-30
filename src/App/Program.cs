@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -29,16 +30,16 @@ namespace MemoV2
         static extern bool SetDllDirectory(string lpPathName);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+        static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int maxCount);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern int GetClassName(IntPtr hWnd, StringBuilder className, int maxCount);
 
         [DllImport("user32.dll")]
-        static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+        internal static extern bool SetForegroundWindow(IntPtr hWnd);
 
         [DllImport("user32.dll")]
-        static extern bool IsIconic(IntPtr hWnd);
-
-        [DllImport("user32.dll")]
-        static extern bool SetForegroundWindow(IntPtr hWnd);
+        static extern bool AllowSetForegroundWindow(uint processId);
 
         [DllImport("user32.dll")]
         static extern bool PostMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
@@ -70,40 +71,45 @@ namespace MemoV2
             int selfPid = Process.GetCurrentProcess().Id;
             bool signaled = false;
 
-            Process[] all = Process.GetProcesses();
+            Process[] all = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(selfExe));
             foreach (Process p in all)
             {
                 try
                 {
-                    if (p.Id == selfPid) continue;
-                    if (!string.Equals(p.MainModule.FileName, selfExe, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (signaled || p.Id == selfPid) continue;
+                    // Installed and portable copies share a mutex. A matching caption alone
+                    // does not identify either copy, especially with a generic app title.
+                    if (!string.Equals(p.MainModule.FileName, selfExe, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var info = p.MainModule.FileVersionInfo;
+                        if (info.ProductName != AppTitle || info.CompanyName != "Local Memo") continue;
+                    }
                     uint targetPid = (uint)p.Id;
                     EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
                     {
-                        uint winPid;
-                        GetWindowThreadProcessId(hWnd, out winPid);
-                        if (winPid == targetPid)
-                        {
-                            PostMessage(hWnd, WM_SHOWMAIN, IntPtr.Zero, IntPtr.Zero);
-                            signaled = true;
-                        }
-                        return true;
+                        if (!IsMainWindow(hWnd, targetPid)) return true;
+                        AllowSetForegroundWindow(targetPid);
+                        signaled = PostMessage(hWnd, WM_SHOWMAIN, IntPtr.Zero, IntPtr.Zero);
+                        return !signaled;
                     }, IntPtr.Zero);
                 }
                 catch { }
                 finally { try { p.Dispose(); } catch { } }
             }
+        }
 
-            if (!signaled)
-            {
-                IntPtr h = FindWindow(null, AppTitle);
-                if (h != IntPtr.Zero)
-                {
-                    PostMessage(h, WM_SHOWMAIN, IntPtr.Zero, IntPtr.Zero);
-                    if (IsIconic(h)) ShowWindow(h, 9);
-                    SetForegroundWindow(h);
-                }
-            }
+        internal static bool IsMainWindow(IntPtr handle, uint processId)
+        {
+            uint owner;
+            GetWindowThreadProcessId(handle, out owner);
+            if (owner != processId) return false;
+            // MessageBox 等系统对话框（类名 #32770）也用同一个标题，只认 WinForms 主窗体。
+            var cls = new StringBuilder(256);
+            GetClassName(handle, cls, cls.Capacity);
+            if (!cls.ToString().StartsWith("WindowsForms10.", StringComparison.Ordinal)) return false;
+            var caption = new StringBuilder(AppTitle.Length + 2);
+            GetWindowText(handle, caption, caption.Capacity);
+            return caption.ToString() == AppTitle;
         }
 
         [STAThread]

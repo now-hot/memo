@@ -128,21 +128,20 @@ try {
     // Find & replace inside editor (must skip non-editable cards and computed math spans)
     await page.locator('#editor').click();
     await page.keyboard.press('Control+f');
+    const waitForCount = expected => page.waitForFunction(value =>
+      document.querySelector('#find-count').textContent === value, expected);
     await page.fill('#find-input', '价格');
-    await page.waitForTimeout(60);
-    const findCount = await page.locator('#find-count').textContent();
-    assert.match(findCount || '', /1 \/ 2/);
+    await waitForCount('1 / 2');
     // Searching for computed math value "120" inside .math-res must NOT match or allow replacing it
     await page.fill('#find-input', '120');
-    await page.waitForTimeout(60);
-    assert.equal(await page.locator('#find-count').textContent(), '0 项');
+    await waitForCount('0 项');
     // A zero-width Unicode match must advance past a surrogate pair.
     await page.locator('#editor').evaluate(ed => { ed.innerHTML = '<div>\u{20000}x</div>'; });
     await page.click('#find-opt-regex');
     await page.fill('#find-input', '(?=.)|x$');
-    assert.equal(await page.locator('#find-count').textContent(), '0 项');
+    await waitForCount('0 项');
     await page.fill('#find-input', 'x|(?=.)');
-    assert.equal(await page.locator('#find-count').textContent(), '1 / 1');
+    await waitForCount('1 / 1');
     await page.click('#find-done');
 
     // Enter on an empty parent must not discard its child checklist.
@@ -213,6 +212,182 @@ try {
     await context.close();
   }
 
+  // Long notes, IME composition, undo, and delayed link previews in a separate library.
+  {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    page.on('pageerror', e => pageErrors.push('editor: ' + e.message));
+    await page.goto(`${baseUrl}/index.html`);
+    await page.waitForFunction(() => !!Editor.currentNoteId);
+    const typing = await page.evaluate(async () => {
+      const ed = $('#editor');
+      const note = Store.createNote('notes', '<h1>\u200b&nbsp;<br></h1>');
+      Editor.load(note, note.html, false);
+      const emptyTitle = ed.classList.contains('is-empty') && ed.dataset.placeholder === '标题';
+      Editor.load(note, '<div><hr></div>', false);
+      const mediaOnly = !ed.classList.contains('is-empty');
+      Editor.load(note, '<div>#草稿</div>' + '<div>正文</div>'.repeat(100), false);
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+      await frame();
+      const original = domToText;
+      let editorScans = 0;
+      domToText = root => { if (root === ed) editorScans++; return original(root); };
+      try {
+        ed.firstChild.firstChild.appendData('本');
+        ed.dispatchEvent(new InputEvent('input', { inputType: 'insertText', data: '本' }));
+        Editor.flushPendingChange();
+        await frame();
+        const tags = Array.from(CSS.highlights.get('memo-hashtag') || [], range => range.toString());
+        const indexedTags = note.tags;
+        Editor.load(note, '<h1 data-collapsed="true">题</h1><ul class="checklist"><li data-checked="true">甲</li><li>乙</li></ul>', false);
+        ed.querySelector('h1').lastChild.appendData('头');
+        ed.dispatchEvent(new InputEvent('input', { inputType: 'insertText', data: '头' }));
+        Editor.flushPendingChange();
+        await frame();
+        return { emptyTitle, mediaOnly, editorScans, tags, indexedTags, collapsed: !!ed.querySelector('ul.sec-hidden'),
+          words: $('#esb-words').textContent, todo: $('#esb-todo').textContent };
+      } finally { domToText = original; }
+    });
+    assert.deepEqual(typing, { emptyTitle: true, mediaOnly: true, editorScans: 0, tags: ['#草稿本'], indexedTags: ['草稿本'],
+      collapsed: true, words: '4 字', todo: '待办 1/2' });
+    const longFind = await page.evaluate(async () => {
+      const note = Store.createNote('notes', '<div>' + '中'.repeat(2050) + '</div><div>中</div>');
+      Editor.load(note, note.html, false);
+      Editor.openFindBar(true, '');
+      const input = $('#find-input');
+      input.dispatchEvent(new CompositionEvent('compositionstart'));
+      input.value = '中';
+      input.dispatchEvent(new InputEvent('input', { isComposing: true }));
+      const imeEnter = new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, cancelable: true });
+      input.dispatchEvent(imeEnter);
+      await new Promise(resolve => setTimeout(resolve, 120));
+      const duringIme = $('#find-count').textContent;
+      input.dispatchEvent(new CompositionEvent('compositionend'));
+      // A command before the debounce elapses must use the new query.
+      $('#find-prev').click();
+      const last = $('#find-count').textContent;
+      const lastInSecond = !!$('#editor > div:last-child .find-hit.current');
+      $('#find-next').click();
+      const painted = $$('#editor .find-hit').length;
+      $('#replace-input').value = 'ONE';
+      $('#replace-one').click();
+      $('#replace-input').value = 'A';
+      $('#replace-all').click();
+      const count = $('#find-count').textContent;
+      const after = $('#editor').textContent;
+      Editor.undo();
+      const undo = $('#editor').textContent;
+      Editor.undo();
+      const original = $('#editor').textContent;
+      Editor.redo();
+      Editor.redo();
+      return { duringIme, prevented: imeEnter.defaultPrevented, last, lastInSecond, painted, count,
+        after, undo, original, redo: $('#editor').textContent, persisted: !note.html.includes('find-hit') && !note.html.includes('中') };
+    });
+    assert.equal(longFind.duringIme, '');
+    assert.equal(longFind.prevented, false);
+    assert.equal(longFind.last, '2051 / 2051');
+    assert.equal(longFind.lastInSecond, true);
+    assert.ok(longFind.painted > 0 && longFind.painted < 2051);
+    assert.equal(longFind.count, '已替换 2050 处');
+    assert.equal(longFind.after, 'ONE' + 'A'.repeat(2050));
+    assert.equal(longFind.undo, 'ONE' + '中'.repeat(2050));
+    assert.equal(longFind.original, '中'.repeat(2051));
+    assert.equal(longFind.redo, longFind.after);
+    assert.equal(longFind.persisted, true);
+
+    const inline = await page.evaluate(() => {
+      const note = Store.createNote('notes', '<h1 data-collapsed="true">标题</h1><div><b>a</b><i>bab</i></div>' +
+        '<div>a<br>b</div><table><tr><td>ab</td><td>a</td><td>b</td></tr></table>' +
+        '<ul><li>ab<ul><li>ab</li></ul></li></ul><div contenteditable="false">ab</div>');
+      Editor.load(note, note.html, false);
+      const ed = $('#editor');
+      ed.focus();
+      window.getSelection().collapse($('h1', ed).lastChild, 0);
+      const bracket = new KeyboardEvent('keydown', { key: ']', ctrlKey: true, altKey: true,
+        modifierAltGraph: true, bubbles: true, cancelable: true });
+      ed.dispatchEvent(bracket);
+      const collapsed = $('h1', ed).dataset.collapsed;
+      Editor.openFindBar(true, 'ab');
+      const expanded = !$('.find-hit.current').closest('.sec-hidden');
+      const count = $('#find-count').textContent;
+      $('#replace-input').value = 'XYZ';
+      $('#replace-one').click();
+      $('#replace-input').value = 'Q';
+      $('#replace-all').click();
+      return { count, collapsed, expanded, prevented: bracket.defaultPrevented, html: Editor.getCleanHtml() };
+    });
+    assert.equal(inline.prevented, false);
+    assert.equal(inline.collapsed, 'true');
+    assert.equal(inline.expanded, true);
+    assert.equal(inline.count, '1 / 5');
+    assert.match(inline.html, /<b>XYZ<\/b><i>Q<\/i>/);
+    assert.match(inline.html, /a<br>b/);
+    assert.match(inline.html, /<td>Q<\/td><td>a<\/td><td>b<\/td>/);
+    assert.match(inline.html, /<li>Q<ul><li>Q<\/li>/);
+    assert.match(inline.html, /contenteditable="false">ab/);
+    const cardResults = await page.evaluate(async () => {
+      const originalModal = UI.modal;
+      const oldCall = Bridge.call;
+      let resolveMeta;
+      let validation;
+      const urls = ['http://nas:5000', 'https://[::1]:5001', 'nas', 'https://bad port.invalid'];
+      UI.modal = async opts => {
+        const input = { type: 'url', url: 'https://card.invalid/demo', label: '', asCard: true };
+        validation = urls.map(url => opts.validate({ ...input, url }) === null);
+        return input;
+      };
+      Bridge.call = (cmd, payload) => cmd === 'fetchUrlMeta'
+        ? new Promise(resolve => { resolveMeta = resolve; }) : oldCall(cmd, payload);
+      const results = [];
+      try {
+        Editor.closeFindBar();
+        for (const when of ['before-redo', 'after-redo', 'during-input', 'abandoned', 'background']) {
+          const note = Store.createNote('notes', '<div>original</div>');
+          Editor.load(note, note.html, false);
+          Editor.focusEnd();
+          const done = Editor.openAddLinkDialog();
+          await Promise.resolve();
+          if (when === 'background') {
+            const other = Store.createNote('notes', '<div>other</div>');
+            Editor.load(other, other.html, false);
+          } else {
+            Editor.undo();
+            if (when === 'after-redo' || when === 'during-input') Editor.redo();
+            if (when === 'abandoned' || when === 'during-input') {
+              Editor.focusEnd();
+              document.execCommand('insertText', false, ' keep');
+            }
+          }
+          resolveMeta({ title: 'Final title', desc: 'preview', host: 'card.invalid' });
+          await done;
+          const resolvedEarly = !!$('#editor .link-card');
+          if (when === 'before-redo') Editor.redo();
+          if (when === 'background') Editor.load(note, note.html, false);
+          Editor.flushPendingChange();
+          const title = $('#editor .lc-title')?.textContent || '';
+          const kept = $('#editor').textContent.includes('keep');
+          const saved = note.html.includes('Final title');
+          const stale = note.html.includes('data-lc-id');
+          Editor.undo();
+          const undoTitle = $('#editor .lc-title')?.textContent || '';
+          results.push({ when, resolvedEarly, title, kept, saved, stale, undoTitle });
+        }
+      } finally { UI.modal = originalModal; Bridge.call = oldCall; }
+      return { validation, results };
+    });
+    assert.deepEqual(cardResults.validation, [true, true, false, false]);
+    for (const result of cardResults.results) {
+      assert.equal(result.resolvedEarly, ['after-redo', 'during-input'].includes(result.when), result.when);
+      assert.equal(result.title, result.when === 'abandoned' ? '' : 'Final title', result.when);
+      assert.equal(result.saved, result.when !== 'abandoned', result.when);
+      assert.equal(result.stale, false, result.when);
+      assert.equal(result.kept, ['abandoned', 'during-input'].includes(result.when), result.when);
+      assert.equal(result.undoTitle, result.when === 'during-input' ? 'Final title' : '', result.when);
+    }
+    await context.close();
+  }
+
   // 2. Desktop sticky page E2E (sticky.html with mock webview host)
   {
     const context = await browser.newContext({ viewport: { width: 380, height: 420 } });
@@ -260,6 +435,15 @@ try {
     const edits = await page.evaluate(() => window.__sent.filter(m => m.type === 'editHtml'));
     assert.ok(edits.length >= 1);
     assert.match(edits[edits.length - 1].html, /补充一条/);
+    const statuses = await page.evaluate(({ seq, noteId }) => {
+      const report = (id, version, saved) => {
+        window.__emitHost({ type: 'status', noteId: id, seq: version, saved });
+        return document.querySelector('#st-status').textContent;
+      };
+      return [report(noteId, seq - 1, true), report('n2', seq, true), report(noteId, seq, false),
+        report(noteId, seq - 1, true), report(noteId, seq, true)];
+    }, edits.at(-1));
+    assert.deepEqual(statuses, ['保存中…', '保存中…', '保存失败', '保存失败', '已保存']);
 
     // Verify sticky note in default 'auto' mode live-syncs background & accent with main app theme
     assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-sticky-color')), 'auto');
@@ -353,12 +537,32 @@ try {
 
     await dropImage();
     await page.waitForFunction(() => window.__sent.filter(m => m.type === 'pasteImage').length === 2);
+    assert.deepEqual(await page.evaluate(() => {
+      window.__emitHost({ type: 'prepareClose', request: 40 });
+      return [window.__sent.at(-1), document.body.inert];
+    }), [{ type: 'closePrepared', request: 40, ok: false }, false]);
     await page.evaluate(() => {
       const request = window.__sent.filter(m => m.type === 'pasteImage').pop();
       window.__emitHost({ type: 'state', note: { id: 'n2', title: '第二条便签', html: '<h1>第二条便签</h1>', editable: true } });
       window.__emitHost({ type: 'imageSaved', reqId: request.reqId, url: 'https://media.memo/late.png', fileName: 'late.png' });
     });
     assert.equal(await page.locator('#st-editor img').count(), 0, 'late image must not appear in another note');
+
+    const closing = await page.locator('#st-editor').evaluate(ed => {
+      ed.focus();
+      ed.querySelector('h1').append('最后一个字');
+      ed.dispatchEvent(new InputEvent('input', { inputType: 'insertText', bubbles: true }));
+      window.__emitHost({ type: 'prepareClose', request: 42 });
+      const [edit, receipt] = window.__sent.slice(-2);
+      window.__emitHost({ type: 'cancelCloseSave', request: 41 });
+      const waiting = document.body.inert;
+      window.__emitHost({ type: 'cancelCloseSave', request: 42 });
+      return { edit, receipt, waiting, restored: !document.body.inert };
+    });
+    assert.equal(closing.edit.type, 'editHtml');
+    assert.match(closing.edit.html, /最后一个字/);
+    assert.deepEqual(closing.receipt, { type: 'closePrepared', request: 42, stickySeq: closing.edit.seq, ok: true });
+    assert.ok(closing.waiting && closing.restored);
 
     await context.close();
   }
@@ -394,11 +598,30 @@ try {
 
     const t0 = Date.now();
     await page.fill('#search', '特殊命中词XYZ');
-    await page.waitForTimeout(220);
+    await page.waitForFunction(() => document.querySelectorAll('#notelist .note-item').length === 1);
     const searchCount = await page.locator('#notelist .note-item').count();
     assert.equal(searchCount, 1);
     const elapsed = Date.now() - t0;
     console.log(`[e2e] 1200-note virtualized rows=${mountedRows}, search elapsed=${elapsed}ms`);
+    await page.evaluate(async () => {
+      const note = Store.getNote('note-777');
+      await Store.updateNoteHtml(note, '<h1>更新后</h1><div>newMixedCase</div>');
+    });
+    await page.fill('#search', '特殊命中词xyz');
+    await page.getByText('无匹配结果', { exact: true }).waitFor();
+    await page.fill('#search', 'NEWMIXEDCASE');
+    await page.locator('#notelist .note-item').first().waitFor();
+    assert.equal(await page.locator('#notelist .note-item').count(), 1);
+    await page.evaluate(async () => {
+      await Store.setupPassword('test-password', '');
+      await Store.lockNote(Store.getNote('note-777'));
+    });
+    await page.fill('#search', 'newmixedcase');
+    await page.getByText('无匹配结果', { exact: true }).waitFor();
+    await page.fill('#search', '更新后');
+    await page.locator('#notelist .note-item').first().waitFor();
+    assert.equal(await page.locator('#notelist .note-item').count(), 1, 'a locked note remains searchable by title only');
+    assert.equal(await page.evaluate(() => JSON.stringify(Store.data).includes('newMixedCase')), false);
     await context.close();
   }
 
@@ -544,6 +767,41 @@ try {
     });
     assert.deepEqual(receipts, [['finishQuickNote', 2, true], ['finishQuickNote', 1, true], ['finishCloseSave', 2, true]]);
 
+    // A timed-out request may return while a second close attempt is waiting.
+    const closeState = await page.evaluate(async () => {
+      const original = Store.flushForUpdate;
+      const pending = [];
+      Store.flushForUpdate = () => new Promise(resolve => pending.push(resolve));
+      try {
+        const first = window.onHostEvent('beforeClose', { request: 31 });
+        await window.onHostEvent('cancelCloseSave', { request: 31 });
+        const interactive = !document.body.inert;
+        const second = window.onHostEvent('beforeClose', { request: 32 });
+        await Promise.resolve();
+        pending[0]();
+        await first;
+        const stillWaiting = document.body.inert;
+        pending[1]();
+        await second;
+        const replies = window.__hostCalls.filter(c => c.cmd === 'finishCloseSave' && c.payload.request);
+        return [interactive, stillWaiting, !document.body.inert, replies.map(c => c.payload.request)];
+      } finally { Store.flushForUpdate = original; }
+    });
+    assert.deepEqual(closeState, [true, true, true, [32]]);
+
+    const stickyClose = await page.evaluate(async () => {
+      const note = Store.createNote('notes', '<div>before</div>');
+      await window.onHostEvent('beforeClose', { request: 41, stickySeq: 8 });
+      await window.onHostEvent('desktopNoteAction', { type: 'editHtml', noteId: note.id, html: '<div>last sticky edit</div>', seq: 8 });
+      await window.onHostEvent('beforeClose', { request: 42, stickySeq: 8 });
+      const saves = window.__hostCalls.filter(c => c.cmd === 'saveStore');
+      return [
+        window.__hostCalls.filter(c => c.cmd === 'finishCloseSave' && c.payload.request >= 41).map(c => c.payload.ok),
+        JSON.parse(saves.at(-1).payload.json).notes.find(n => n.id === note.id).html,
+      ];
+    });
+    assert.deepEqual(stickyClose, [[false, true], '<div>last sticky edit</div>']);
+
     await page.evaluate(async () => {
       await Store.setupPassword('mock-password', '');
       const note = Store.createNote('notes', '<h1>Private</h1><div>secret text</div>');
@@ -554,6 +812,46 @@ try {
     await page.getByRole('button', { name: '取消', exact: true }).click();
     await page.evaluate(() => window.pendingExport);
     assert.equal(await page.evaluate(() => window.__hostCalls.some(c => c.cmd === 'exportFile')), false);
+
+    const exported = await page.evaluate(async () => {
+      const image = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==';
+      const name = '20261208_000100_aabbccdd.png';
+      const html = '<div>Images!<img alt="原图" src="https://image.invalid/photo.png" srcset="https://image.invalid/2x.png 2x">' +
+        '<img src="https://media.memo/' + name + '"><img src="' + image + '"></div>' +
+        '<a href="https://example.invalid/article"><b><img alt="封面" src="https://image.invalid/cover.png"></b></a>' +
+        '<img alt="特殊[图]!" src="https://image.invalid/solo(1).png">';
+      const note = Store.createNote('notes', html);
+      const call = Bridge.call;
+      const files = {};
+      try {
+        Bridge.call = async (cmd, p) => {
+          if (cmd === 'readMediaDataUris') return { [name]: image };
+          if (cmd === 'exportFile') { files[p.defaultName.split('.').pop()] = p.content; return { saved: true }; }
+          return call(cmd, p);
+        };
+        const exporter = NoteExportHistory.create({});
+        for (const format of ['html', 'md']) await exporter.exportNote(note, format);
+        return { ...files, unchanged: note.html === html };
+      } finally { Bridge.call = call; }
+    });
+    assert.equal(exported.unchanged, true);
+    assert.match(exported.md, /\[原图\]\(<https:\/\/image\.invalid\/photo\.png>\)/);
+    assert.doesNotMatch(exported.md, /!\[[^\]]*\]\(<?https?:/);
+    assert.match(exported.md, /!\[\]\(20261208_000100_aabbccdd\.png\)/);
+    assert.ok(exported.md.includes('[**封面**](https://example.invalid/article)'));
+    assert.ok(exported.md.includes('[特殊\\[图\\]\\!](<https://image.invalid/solo(1).png>)'));
+    assert.doesNotMatch(exported.md, /cover\.png/);
+    const offline = await context.newPage();
+    const attempted = [];
+    await offline.route('**/*', route => { attempted.push(route.request().url()); return route.abort(); });
+    await offline.setContent(exported.html);
+    assert.deepEqual(attempted, []);
+    assert.equal(await offline.locator('img[srcset], img[src^="http"]').count(), 0);
+    assert.deepEqual(await offline.locator('img').evaluateAll(imgs => imgs.map(im => im.naturalWidth)), [4, 4]);
+    assert.equal(await offline.getByRole('link', { name: '原图' }).getAttribute('href'), 'https://image.invalid/photo.png');
+    assert.equal(await offline.getByRole('link', { name: '封面' }).getAttribute('href'), 'https://example.invalid/article');
+    assert.equal(await offline.getByRole('link', { name: '特殊[图]!' }).getAttribute('href'), 'https://image.invalid/solo(1).png');
+    await offline.close();
 
     await context.close();
   }

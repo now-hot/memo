@@ -21,7 +21,7 @@ try {
         Select-Object -ExpandProperty FullName
     $cscArgs = @(
         '/nologo', '/target:exe', '/platform:x64', '/codepage:65001',
-        '/main:MemoV2.HostSelfTests',
+        '/main:MemoV2.HostSelfTests', '/define:HOST_TESTS',
         "/out:$outExe",
         "/r:$wvCore",
         "/r:$wvWin",
@@ -33,14 +33,27 @@ try {
         '/r:System.IO.Compression.FileSystem.dll',
         '/r:System.Web.Extensions.dll',
         $verCs,
+        (Join-Path $repoRoot 'src\Installer\Uninstall.cs'),
+        (Join-Path $repoRoot 'src\Installer\Setup.cs'),
         (Join-Path $scriptDir 'host-tests.cs')
     ) + $appSources
 
     & $csc @cscArgs
     if ($LASTEXITCODE -ne 0) { throw "Host test compilation failed" }
 
-    & $outExe
-    if ($LASTEXITCODE -ne 0) { throw "Host tests failed with exit code $LASTEXITCODE" }
+    $fixture = Join-Path $env:TEMP ("memo_junction_" + [Guid]::NewGuid().ToString('N'))
+    $target = Join-Path $fixture 'target'
+    $junction = Join-Path $fixture 'link'
+    [IO.Directory]::CreateDirectory($target) | Out-Null
+    try {
+        New-Item -ItemType Junction -Path $junction -Target $target -ErrorAction Stop | Out-Null
+        & $outExe $junction
+        if ($LASTEXITCODE -ne 0) { throw "Host tests failed with exit code $LASTEXITCODE" }
+    } finally {
+        if ([IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) }
+        [IO.Directory]::Delete($target)
+        [IO.Directory]::Delete($fixture)
+    }
 } finally {
     if (Test-Path $outExe) { Remove-Item $outExe -Force -ErrorAction SilentlyContinue }
 }

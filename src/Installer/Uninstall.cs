@@ -1,15 +1,22 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
+using MemoV2;
 
+#if !HOST_TESTS
 [assembly: AssemblyTitle("卸载 备忘录")]
 [assembly: AssemblyProduct("备忘录")]
+#endif
 
 namespace MemoUninstaller
 {
@@ -43,7 +50,8 @@ namespace MemoUninstaller
             }
 
             string installDir = Path.GetFullPath(AppDomain.CurrentDomain.BaseDirectory).TrimEnd('\\');
-            string dataDir = ReadRegValue("DataDir");
+            bool registered = IsRegisteredHere(installDir);
+            string dataDir = registered ? ReadRegValue("DataDir") : "";
 
             if (!silent)
             {
@@ -63,7 +71,18 @@ namespace MemoUninstaller
                         AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return 1;
                 }
-                PerformUninstall(installDir, dataDir, deleteData, silent);
+                try
+                {
+                    if (registered != IsRegisteredHere(installDir) || (registered &&
+                        !dataDir.Equals(ReadRegValue("DataDir"), StringComparison.OrdinalIgnoreCase)))
+                        throw new IOException("安装或数据目录已经变更，请重新启动卸载程序。");
+                    PerformUninstall(installDir, dataDir, registered, deleteData, silent);
+                }
+                catch (Exception ex)
+                {
+                    if (!silent) MessageBox.Show("卸载未完成：" + ex.Message, AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return 1;
+                }
             }
             return 0;
         }
@@ -81,31 +100,41 @@ namespace MemoUninstaller
             return "";
         }
 
-        static void PerformUninstall(string installDir, string dataDir, bool deleteData, bool silent)
+        static bool IsRegisteredHere(string installDir)
         {
-            string mainExe = Path.Combine(installDir, AppTitle + ".exe");
+            try { return installDir.Equals(StoragePaths.Normalize(ReadRegValue("InstallDir")), StringComparison.OrdinalIgnoreCase); }
+            catch { return false; }
+        }
 
-            // 2. 删除桌面和开始菜单快捷方式
-            TryDeleteFile(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), AppTitle + ".lnk"));
-            TryDeleteFile(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), AppTitle + ".lnk"));
-
-            // 3. 清理 WebView2 缓存目录
-            string cacheDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KeleMemoApp");
-            TryDeleteDir(cacheDir);
-
-            // 4. 若用户明确勾选删除个人数据，且目录安全，则删除数据文件夹
-            if (deleteData && !string.IsNullOrWhiteSpace(dataDir) && IsSafeDirToDelete(dataDir))
+        static void PerformUninstall(string installDir, string dataDir, bool registered, bool deleteData, bool silent)
+        {
+            StoragePaths.RequireDirectPath(StoragePaths.Normalize(installDir));
+            using (Stream manifest = Assembly.GetExecutingAssembly().GetManifestResourceStream("program-files.txt"))
             {
-                TryDeleteDir(dataDir);
+                if (manifest == null) throw new IOException("无法确认程序文件清单，已停止卸载。");
+                if (deleteData)
+                {
+                    if (!registered) throw new IOException("此程序不是当前注册的安装副本，未删除数据。");
+                    DeleteLibrary(installDir, dataDir);
+                }
+                using (StreamReader reader = new StreamReader(manifest, Encoding.UTF8))
+                    DeleteProgramFiles(installDir, reader);
             }
 
-            // 5. 清理注册表项
-            try { Registry.CurrentUser.DeleteSubKeyTree(RegUninstallKey, false); } catch { }
-            try { Registry.CurrentUser.DeleteSubKeyTree(RegAppKey, false); } catch { }
-
-            // 6. 仅精准删除本应用的文件与 app 子目录；绝不对用户自定义安装目录执行递归 rmdir /s
-            TryDeleteDir(Path.Combine(installDir, "app"));
-            TryDeleteFile(mainExe);
+            if (registered)
+            {
+                string config = Path.Combine(installDir, "app", "storage.json");
+                var cfg = ReadConfig(config);
+                if (cfg != null && cfg.Count == 1 && cfg.ContainsKey("dataDir") &&
+                    dataDir.Equals(Convert.ToString(cfg["dataDir"]), StringComparison.OrdinalIgnoreCase))
+                    File.Delete(config);
+                RemoveEmptyDirectory(Path.Combine(installDir, "app"));
+                string mainExe = Path.Combine(installDir, AppTitle + ".exe");
+                DeleteShortcut(Environment.SpecialFolder.DesktopDirectory, mainExe);
+                DeleteShortcut(Environment.SpecialFolder.Programs, mainExe);
+                Registry.CurrentUser.DeleteSubKeyTree(RegUninstallKey, false);
+                Registry.CurrentUser.DeleteSubKeyTree(RegAppKey, false);
+            }
 
             if (!silent)
             {
@@ -114,6 +143,127 @@ namespace MemoUninstaller
 
             // 7. 通过独立临时脚本仅删除自身 Uninstall.exe，并仅当安装目录已完全为空时移除空目录（无 /s）
             ScheduleSelfCleanup(Application.ExecutablePath, IsSafeDirToDelete(installDir) ? installDir : null);
+        }
+
+        static Dictionary<string, object> ReadConfig(string path)
+        {
+            if (!File.Exists(path)) return null;
+            StoragePaths.RequireDirectPath(path);
+            try
+            {
+                if (new FileInfo(path).Length > 65536) return null;
+                return new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(File.ReadAllText(path));
+            }
+            catch (ArgumentException) { return null; }
+            catch (InvalidOperationException) { return null; }
+        }
+
+        internal static void DeleteLibrary(string installDir, string dataDir)
+        {
+            dataDir = StoragePaths.Normalize(dataDir);
+            if (!IsSafeDirToDelete(dataDir)) throw new IOException("数据目录受保护，未删除数据。");
+            StoragePaths.ValidateDataLocation(installDir, dataDir);
+            if (!Directory.Exists(dataDir)) return;
+            var files = new List<string>();
+            foreach (string name in new[] { "store.json", "store.backup.json" })
+            {
+                string path = Path.Combine(dataDir, name);
+                if (StoragePaths.IsLibrary(path)) files.Add(path);
+            }
+            string media = Path.Combine(dataDir, "media");
+            if (files.Count == 0)
+            {
+                // 打开过但还没保存笔记时，目录里只有应用自己的窗口状态和便利贴草稿。
+                List<string> owned;
+                if (!StoragePaths.TryListAppOwnedFiles(dataDir, out owned))
+                    throw new IOException("无法确认此目录包含备忘录数据，未删除文件。请取消勾选删除个人数据后重试。");
+                foreach (string path in owned) StoragePaths.RequireDirectPath(path);
+                foreach (string path in owned) File.Delete(path);
+                RemoveEmptyDirectory(media);
+                RemoveEmptyDirectory(dataDir);
+                return;
+            }
+            if (Directory.Exists(media))
+            {
+                foreach (string path in Directory.GetFiles(media))
+                    if (StoragePaths.IsMediaFile(Path.GetFileName(path))) files.Add(path);
+            }
+            string window = Path.Combine(dataDir, "window.json");
+            var state = ReadConfig(window);
+            if (state != null && state.ContainsKey("desktopMonitor") && state.ContainsKey("desktopHasPos"))
+                files.Add(window);
+            foreach (string path in Directory.GetFiles(dataDir, "desktop-sticky*.txt"))
+            {
+                string name = Path.GetFileName(path);
+                if (name.Equals(StoragePaths.DesktopDraftFile, StringComparison.OrdinalIgnoreCase) ||
+                    Regex.IsMatch(name, @"\Adesktop-sticky\.migrated-[0-9]{14}\.txt\z", RegexOptions.IgnoreCase))
+                    files.Add(path);
+            }
+            foreach (string path in files) StoragePaths.RequireDirectPath(path);
+            // Keep the identifying store until its attachments have been removed.
+            for (int i = files.Count - 1; i >= 0; i--) File.Delete(files[i]);
+            RemoveEmptyDirectory(media);
+            RemoveEmptyDirectory(dataDir);
+        }
+
+        internal static void DeleteProgramFiles(string installDir, TextReader manifest)
+        {
+            var dirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string line;
+            while ((line = manifest.ReadLine()) != null)
+            {
+                if (line.Length < 66 || line[64] != '\t') throw new IOException("无法读取程序文件清单。");
+                string path = Path.GetFullPath(Path.Combine(installDir, line.Substring(65)));
+                if (!path.StartsWith(installDir + "\\", StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("程序文件清单路径无效。");
+                if (!File.Exists(path)) continue;
+                StoragePaths.RequireDirectPath(path);
+                using (SHA256 sha = SHA256.Create())
+                using (Stream input = File.OpenRead(path))
+                {
+                    string hash = BitConverter.ToString(sha.ComputeHash(input)).Replace("-", "");
+                    if (!hash.Equals(line.Substring(0, 64), StringComparison.OrdinalIgnoreCase)) continue;
+                }
+                File.Delete(path);
+                for (string dir = Path.GetDirectoryName(path); dir != null && dir.Length > installDir.Length; dir = Path.GetDirectoryName(dir))
+                    dirs.Add(dir);
+            }
+            var ordered = new List<string>(dirs);
+            ordered.Sort((a, b) => b.Length.CompareTo(a.Length));
+            foreach (string dir in ordered) RemoveEmptyDirectory(dir);
+        }
+
+        static void RemoveEmptyDirectory(string dir)
+        {
+            try
+            {
+                StoragePaths.RequireDirectPath(dir);
+                Directory.Delete(dir);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        static void DeleteShortcut(Environment.SpecialFolder folder, string target)
+        {
+            object shell = null, shortcut = null;
+            try
+            {
+                string path = Path.Combine(Environment.GetFolderPath(folder), AppTitle + ".lnk");
+                if (!File.Exists(path)) return;
+                StoragePaths.RequireDirectPath(path);
+                Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+                shell = Activator.CreateInstance(shellType);
+                shortcut = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { path });
+                object current = shortcut.GetType().InvokeMember("TargetPath", BindingFlags.GetProperty, null, shortcut, null);
+                if (target.Equals(Convert.ToString(current), StringComparison.OrdinalIgnoreCase)) File.Delete(path);
+            }
+            catch { }
+            finally
+            {
+                if (shortcut != null && Marshal.IsComObject(shortcut)) Marshal.ReleaseComObject(shortcut);
+                if (shell != null && Marshal.IsComObject(shell)) Marshal.ReleaseComObject(shell);
+            }
         }
 
         static void ScheduleSelfCleanup(string selfExe, string emptyDirCandidate)
@@ -175,8 +325,6 @@ namespace MemoUninstaller
             catch { return false; }
         }
 
-        static void TryDeleteFile(string p) { try { if (File.Exists(p)) File.Delete(p); } catch { } }
-        static void TryDeleteDir(string d) { try { if (Directory.Exists(d)) Directory.Delete(d, true); } catch { } }
     }
 
     sealed class UninstallForm : Form
@@ -218,14 +366,27 @@ namespace MemoUninstaller
                 Size = new Size(S(392), S(44))
             };
 
+            bool showData = !string.IsNullOrEmpty(dataDir) && Directory.Exists(dataDir);
             chkData = new CheckBox
             {
-                Text = string.IsNullOrEmpty(dataDir) ? "同时删除个人备忘录数据" : ("同时删除个人备忘录数据 (" + dataDir + ")"),
+                Text = "同时删除个人备忘录数据",
                 ForeColor = Color.FromArgb(179, 72, 50),
-                Location = new Point(S(26), S(112)),
-                Size = new Size(S(390), S(36)),
+                Location = new Point(S(26), S(108)),
+                AutoSize = true,
                 Checked = false,
-                Visible = !string.IsNullOrEmpty(dataDir) && Directory.Exists(dataDir)
+                Visible = showData
+            };
+
+            // 路径单独一行显示，避免长路径把复选框文字折成两行导致与勾选框错位。
+            Label dataPath = new Label
+            {
+                Text = dataDir ?? "",
+                ForeColor = Color.FromArgb(128, 132, 124),
+                Font = new Font("Microsoft YaHei UI", 8.5f),
+                Location = new Point(S(44), S(134)),
+                Size = new Size(S(372), S(20)),
+                AutoEllipsis = true,
+                Visible = showData
             };
 
             Button btnCancel = new Button
@@ -266,7 +427,7 @@ namespace MemoUninstaller
             };
 
             CancelButton = btnCancel;
-            Controls.AddRange(new Control[] { title, sub, chkData, btnCancel, btnOk });
+            Controls.AddRange(new Control[] { title, sub, chkData, dataPath, btnCancel, btnOk });
         }
     }
 }

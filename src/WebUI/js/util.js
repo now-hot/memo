@@ -433,13 +433,31 @@ function sanitizeHtml(html) {
   return box.innerHTML;
 }
 
+// Preserve the destination without requesting external images when an export is opened.
+function exportImageSource(im) {
+  const src = (im.getAttribute('src') || '').trim();
+  const file = im.getAttribute('data-file') || (src.startsWith('https://media.memo/') ? src.slice('https://media.memo/'.length).split(/[?#]/)[0] : '');
+  const label = im.getAttribute('alt') || '';
+  if (/^data:image\/(?:png|jpe?g|gif|webp|bmp);base64,[a-z0-9+/=\s]+$/i.test(src)) {
+    return { data: src, file: MEDIA_NAME_RE.test(file) ? file : '', label };
+  }
+  if ((!src || src.startsWith('https://media.memo/')) && MEDIA_NAME_RE.test(file)) return { file, label };
+  if (/^https?:\/\//i.test(src)) {
+    try {
+      const url = new URL(src);
+      if (url.hostname !== 'media.memo') return { link: url.href, label: label || '外部图片' };
+    } catch (e) { }
+  }
+  return { label: label || '图片未嵌入' };
+}
+
 /* ---------------- Markdown ---------------- */
-function inlineToMd(node) {
+function inlineToMd(node, single = false, inLink = false) {
   let s = '';
-  for (let c = node.firstChild; c; c = c.nextSibling) {
+  for (let c = single ? node : node.firstChild; c; c = single ? null : c.nextSibling) {
     if (c.nodeType === 3) { s += c.nodeValue.replace(/\u00a0/g, ' ').replace(/\u200b/g, ''); continue; }
     if (c.nodeType !== 1) continue;
-    const t = c.tagName, inner = () => inlineToMd(c);
+    const t = c.tagName, inner = () => inlineToMd(c, false, inLink || t === 'A');
     if (t === 'BR') s += '  \n';
     else if (t === 'B' || t === 'STRONG') { const x = inner(); s += x.trim() ? '**' + x + '**' : x; }
     else if (t === 'I' || t === 'EM') { const x = inner(); s += x.trim() ? '*' + x + '*' : x; }
@@ -451,7 +469,14 @@ function inlineToMd(node) {
       if (/^https?:|^mailto:/.test(href)) s += '[' + inner() + '](' + href + ')';
       else s += inner();
     }
-    else if (t === 'IMG') s += '![](' + (c.getAttribute('data-file') || c.getAttribute('src') || '') + ')';
+    else if (t === 'IMG') {
+      const { file, data, link, label } = exportImageSource(c);
+      if (file || data) s += '![](' + (file || data) + ')';
+      else {
+        const text = label.replace(/[\r\n]+/g, ' ').replace(/[\\[\]<>!~*_\x60]/g, '\\$&');
+        s += link && !inLink ? '（[' + text + '](<' + link + '>)）' : text;
+      }
+    }
     else s += inner();
   }
   return s;
@@ -518,7 +543,7 @@ function htmlToMarkdown(html) {
       }
     }
     else {
-      const line = inlineToMd(el);
+      const line = inlineToMd(el, tag === 'IMG' || tag === 'A');
       out.push(line.trim() ? line.replace(/\s+$/, '') : '');
     }
   }

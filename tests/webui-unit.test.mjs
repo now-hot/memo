@@ -8,7 +8,7 @@ const repoRoot = process.cwd();
 const jsDir = join(repoRoot, 'src', 'WebUI', 'js');
 
 // Lightweight DOM stub sufficient for util.js / store.js unit tests in Node (no external packages).
-function createMockDom() {
+function createMockDom(webview) {
   class MockNode {
     constructor(nodeType) {
       this.nodeType = nodeType;
@@ -269,6 +269,10 @@ function createMockDom() {
 
   const sandbox = {
     console,
+    chrome: webview ? { webview } : undefined,
+    CustomEvent: class extends Event {
+      constructor(type, { detail }) { super(type); this.detail = detail; }
+    },
     setTimeout: (fn, ms, ...args) => { const t = setTimeout(fn, ms, ...args); if (t && typeof t.unref === 'function') t.unref(); return t; },
     clearTimeout,
     URL,
@@ -305,18 +309,20 @@ function createMockDom() {
     window: null,
   };
   sandbox.window = sandbox;
-  sandbox.addEventListener = () => {};
-  sandbox.removeEventListener = () => {};
+  const events = new EventTarget();
+  sandbox.addEventListener = events.addEventListener.bind(events);
+  sandbox.removeEventListener = events.removeEventListener.bind(events);
+  sandbox.dispatchEvent = events.dispatchEvent.bind(events);
   sandbox.innerWidth = 1280;
   sandbox.innerHeight = 800;
 
   vm.createContext(sandbox);
-  for (const file of ['util.js', 'folder-media.js', 'store.js']) {
+  for (const file of ['util.js', 'folder-media.js', 'store.js', 'desktop-sticky-sync.js']) {
     const code = readFileSync(join(jsDir, file), 'utf8');
     vm.runInContext(code, sandbox, { filename: file });
   }
   // Expose top-level const bindings from script scope.
-  return vm.runInContext('({ esc, uid, extractTags, titleAndPreview, htmlToText, domToText, serializeCleanHtml, sanitizeHtml, htmlToMarkdown, markdownToHtml, textToHtml, MathEval, Bridge, CryptoBox, FolderMedia, Store, window, document, localStorage, storage })', Object.assign(sandbox, { storage }));
+  return vm.runInContext('({ esc, uid, extractTags, titleAndPreview, htmlToText, domToText, serializeCleanHtml, sanitizeHtml, htmlToMarkdown, markdownToHtml, textToHtml, MathEval, Bridge, CryptoBox, FolderMedia, Store, DesktopStickySync, window, document, localStorage, storage })', Object.assign(sandbox, { storage }));
 }
 
 test('MathEval evaluates expressions, functions, variables, and Chinese operators', () => {
@@ -583,6 +589,216 @@ test('Store password change replaces both the current and backup key wrapping', 
   await assert.rejects(() => CryptoBox.unlockVault('old-password', lockConfig));
   const key = await CryptoBox.unlockVault('new-password', lockConfig);
   assert.match(await CryptoBox.decryptText(key, note.enc, 'note:' + note.id), /私密正文/);
+});
+
+test('Failed password setup and rotation cannot leak into a later queued save', async () => {
+  const { Store, Bridge, localStorage, window } = createMockDom();
+  await Store.init();
+  window.console = { error() {} };
+  const call = Bridge.call;
+  let fail = true;
+  let queued;
+  Bridge.call = async (cmd, payload) => {
+    if (cmd === 'saveStore' && fail) {
+      fail = false;
+      const candidate = JSON.parse(payload.json).lockConfig;
+      assert.equal(Store.getPasswordHint(), candidate.hint === 'new-hint' ? 'old-hint' : '');
+      Store.createNote('notes', '<div>Other edit</div>');
+      queued = Store.flush(true);
+      throw new Error('disk full');
+    }
+    return call(cmd, payload);
+  };
+  const disk = () => JSON.parse(localStorage.getItem('memo_v2_store'));
+  await assert.rejects(Store.setupPassword('failed', 'failed-hint'), /密码未保存.*disk full/);
+  await queued;
+  assert.equal(Store.hasPassword(), false);
+  assert.equal(Store.isUnlockedSession(), false);
+  assert.ok(!disk().lockConfig);
+  await Store.setupPassword('old', 'old-hint');
+  const before = disk().lockConfig;
+  await assert.rejects(Store.changePassword('wrong', 'new', 'new-hint'), { code: 'PASSWORD_INVALID' });
+  fail = true;
+  await assert.rejects(Store.changePassword('old', 'new', 'new-hint'), /密码未保存.*disk full/);
+  await queued;
+  assert.deepEqual(disk().lockConfig, before);
+  assert.equal(Store.getPasswordHint(), 'old-hint');
+  assert.equal(await Store.unlockWithPassword('old'), true);
+  assert.equal(await Store.unlockWithPassword('new'), false);
+});
+
+test('Password committed before media failure stays valid and reports a warning', async () => {
+  const { Store, FolderMedia, localStorage, window } = createMockDom();
+  await Store.init();
+  window.console = { error() {} };
+  const unlock = FolderMedia.unlock;
+  FolderMedia.unlock = async () => { throw new Error('media unavailable'); };
+  const setup = await Store.setupPassword('old', 'old-hint');
+  assert.match(setup.warning, /新密码已生效.*media unavailable/);
+  assert.equal(Store.hasPassword(), true);
+  assert.equal(Store.isUnlockedSession(), false);
+  FolderMedia.unlock = unlock;
+  assert.equal(await Store.unlockWithPassword('old'), true);
+
+  let attempts = 0;
+  FolderMedia.prepare = async () => async () => {
+    if (++attempts === 1) throw new Error('media finalize failed');
+  };
+  const result = await Store.changePassword('old', 'new', 'new-hint');
+  assert.match(result.warning, /新密码已生效.*media finalize failed/);
+  assert.equal(Store.getPasswordHint(), 'new-hint');
+  assert.equal(Store.getSaveStatus().status, 'error');
+  await Store.flushForUpdate();
+  assert.equal(attempts, 2);
+  assert.equal(JSON.parse(localStorage.getItem('memo_v2_store')).lockConfig.hint, 'new-hint');
+  assert.equal(await Store.unlockWithPassword('new'), true);
+});
+
+test('Changing the password preserves sealed folders until they are explicitly unlocked', async () => {
+  const { Store } = createMockDom();
+  await Store.init();
+  await Store.setupPassword('old', '');
+  const folder = Store.createFolder('Private', null);
+  const note = Store.createNote(folder.id, '<div>Private content</div>');
+  await Store.protectFolder(folder.id);
+  await Store.lockSessionNow();
+  await Store.changePassword('old', 'new', '');
+  assert.equal(Store.isFolderSealed(folder.id), true);
+  assert.equal(Store.isUnlockedSession(), false);
+  assert.equal(Store.getNote(note.id), null);
+  assert.equal(await Store.unlockWithPassword('new'), true);
+  assert.equal(Store.getNote(note.id).html, note.html);
+});
+
+test('A browser backup failure after committing the new password is not reported as a failed rotation', async () => {
+  const { Store, localStorage, window } = createMockDom();
+  await Store.init();
+  window.console = { error() {} };
+  await Store.setupPassword('old', 'old-hint');
+  const set = localStorage.setItem;
+  localStorage.setItem = (key, value) => {
+    if (key === 'memo_v2_store_backup') throw new DOMException('No room', 'QuotaExceededError');
+    set(key, value);
+  };
+  const result = await Store.changePassword('old', 'new', 'new-hint');
+  assert.match(result.warning, /新密码已生效.*备份/);
+  assert.equal(Store.getPasswordHint(), 'new-hint');
+  assert.equal(JSON.parse(localStorage.getItem('memo_v2_store')).lockConfig.hint, 'new-hint');
+  assert.equal(localStorage.getItem('memo_v2_store_backup'), null);
+});
+
+test('A delayed native password save blocks later snapshots and still accepts a late reply', async () => {
+  let receive, hold, heldId;
+  const writes = [];
+  const webview = {
+    addEventListener(type, cb) { if (type === 'message') receive = cb; },
+    postMessage(raw) {
+      const { reqId, cmd, payload } = JSON.parse(raw);
+      if (cmd === 'saveStore') {
+        writes.push(JSON.parse(payload.json));
+        if (hold) { heldId = reqId; hold(); hold = null; return; }
+      }
+      receive({ data: { reqId, ok: true, data: cmd === 'loadStore' ? { storeJson: null } : { ok: true } } });
+    },
+  };
+  const { Store, window, document } = createMockDom(webview);
+  await Store.init();
+  const timers = new Map();
+  window.setTimeout = (fn, ms) => { timers.set(fn, ms); return fn; };
+  window.clearTimeout = fn => timers.delete(fn);
+  const started = new Promise(resolve => { hold = resolve; });
+  const setup = Store.setupPassword('password', 'hint');
+  await started;
+  const advisory = [...timers.keys()].find(fn => timers.get(fn) === 30000);
+  advisory();
+  assert.match(document.querySelector('#toast').textContent, /尚未收到保存确认/);
+  assert.equal(Store.hasPassword(), false);
+  Store.createNote('notes', '<div>Later edit</div>');
+  const later = Store.flushForUpdate();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(writes.length, 2, 'only initialization and the unconfirmed setup have been sent');
+  assert.equal(Store.getSaveStatus().status, 'saving');
+  receive({ data: { reqId: heldId, ok: true, data: { ok: true } } });
+  assert.equal((await setup).warning, '');
+  await later;
+  assert.equal(writes.length, 3);
+  assert.equal(writes[2].lockConfig.hint, 'hint');
+  assert.equal(writes[2].notes[0].html, '<div>Later edit</div>');
+});
+
+test('Sticky edits share one autosave, suppress stale replies and recover after failure', async () => {
+  const { Store, Bridge, DesktopStickySync, window } = createMockDom();
+  await Store.init();
+  const note = Store.createNote('notes', '<div>Initial</div>');
+  Store.settings.desktopNoteId = note.id;
+  await Store.flushForUpdate();
+  const timers = new Map();
+  window.setTimeout = (fn, ms) => { timers.set(fn, ms); return fn; };
+  window.clearTimeout = fn => timers.delete(fn);
+  window.Editor = {};
+  window.console = { error() {} };
+  const sync = DesktopStickySync.create({ refreshNoteRowInList() {} });
+  const edits = [], statuses = [];
+  let slow, fail;
+  Bridge.call = async (cmd, payload) => {
+    if (cmd === 'setDesktopNoteStatus') statuses.push([payload.noteId, payload.seq, payload.saved]);
+    if (cmd !== 'saveStore') return;
+    edits.push(JSON.parse(payload.json).notes[0].html);
+    if (slow) await slow;
+    if (fail) throw new Error('disk full');
+  };
+  const edit = seq => sync.handleDesktopNoteAction({ type: 'editHtml', seq, noteId: note.id, html: '<div>' + seq + '</div>' });
+  const autosave = () => {
+    const timer = [...timers.keys()].find(fn => timers.get(fn) === 700);
+    return timer();
+  };
+  await edit(1);
+  await edit(2);
+  assert.deepEqual([...timers.values()], [700]);
+  await autosave();
+  assert.deepEqual(edits, ['<div>2</div>']);
+  assert.deepEqual(statuses, [[note.id, 2, true]]);
+  let release;
+  slow = new Promise(resolve => { release = resolve; });
+  await edit(3);
+  const pending = autosave();
+  await Promise.resolve();
+  assert.equal(edits[1], '<div>3</div>');
+  await edit(4);
+  const queued = autosave();
+  await edit(5);
+  release();
+  await Promise.all([pending, queued]);
+  assert.equal(edits.length, 2, 'an obsolete queued autosave should not rewrite the latest edit');
+  assert.equal(statuses.length, 1);
+  assert.equal(Store.getSaveStatus().status, 'saving');
+  fail = true;
+  await autosave();
+  assert.deepEqual(statuses[1], [note.id, 5, false]);
+  fail = false;
+  await Store.flush(false);
+  assert.deepEqual(statuses[2], [note.id, 5, true]);
+  Store.updateNoteHtml = async () => { throw new Error('rejected'); };
+  await edit(6);
+  await Store.flushForUpdate();
+  assert.deepEqual(statuses.slice(3), [[note.id, 6, false]]);
+});
+
+test('History reuses plain text and falls back for older notes without a plain field', async () => {
+  const { Store, document } = createMockDom();
+  await Store.init();
+  const first = Store.createNote('notes', '<div>abc def</div>');
+  const legacy = Store.createNote('notes', '<div>ghi jkl</div>');
+  delete legacy.plain;
+  const create = document.createElement;
+  let parses = 0;
+  document.createElement = tag => { if (tag === 'template') parses++; return create(tag); };
+  await Store.updateNoteHtml(first, '<div>new</div>');
+  assert.equal(parses, 1);
+  assert.equal(first.history[0].chars, 6);
+  await Store.updateNoteHtml(legacy, '<div>new</div>');
+  assert.equal(parses, 3);
+  assert.equal(legacy.history[0].chars, 6);
 });
 
 test('Store updates the active idle timer immediately when the setting changes', async () => {

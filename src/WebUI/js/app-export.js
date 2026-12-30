@@ -55,7 +55,9 @@ const NoteExportHistory = (function () {
           '.export-card a{color:var(--accent);text-decoration:none;font-weight:600}.export-card small{display:block;color:var(--muted);margin-top:2px}',
           '@media print{:root{--bg:#fff;--fg:#111;--muted:#444;--subtle:#f4f4f4;--line:#ccc}body{margin:0;max-width:100%}}',
         ].join('');
-        const doc = '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' + esc(note.title) +
+        const doc = '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">' +
+          '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">' +
+          '<meta name="referrer" content="no-referrer"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' + esc(note.title) +
           '</title><style>' + exportCss + '</style></head><body>' +
           renderedBody + '</body></html>';
         const r = await Bridge.call('exportFile', { defaultName: safeName + '.html', content: doc, filter: '网页文件 (*.html)|*.html' });
@@ -116,11 +118,15 @@ const NoteExportHistory = (function () {
       if (Bridge.isWV2 && mediaNames.length) {
         try { dataUris = (await Bridge.call('readMediaDataUris', { names: mediaNames })) || {}; } catch (e) { }
       }
+      const localImages = new Map(Object.entries(dataUris).map(([name, uri]) => [name.toLowerCase(), uri]));
+      $$('source[srcset]', t.content).forEach(source => source.removeAttribute('srcset'));
       $$('img', t.content).forEach(im => {
-        const src = im.getAttribute('src') || '';
-        const fn = im.getAttribute('data-file') || (src.startsWith('https://media.memo/') ? src.slice('https://media.memo/'.length) : '');
-        const key = Object.keys(dataUris).find(k => k.toLowerCase() === fn.toLowerCase());
-        if (key && dataUris[key]) im.setAttribute('src', dataUris[key]);
+        const { file, data, link, label } = exportImageSource(im);
+        const embedded = (file && localImages.get(file.toLowerCase())) || data;
+        im.removeAttribute('srcset');
+        if (embedded) im.setAttribute('src', embedded);
+        else if (link && !im.closest('a')) im.replaceWith(h('a', { href: link, rel: 'noopener noreferrer', text: label }));
+        else im.replaceWith(document.createTextNode(label || '图片未嵌入'));
       });
       $$('.att-card', t.content).forEach(card => {
         const name = card.getAttribute('data-name') || card.getAttribute('data-file') || '附件';

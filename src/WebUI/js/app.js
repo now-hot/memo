@@ -9,6 +9,8 @@ const App = (function () {
   let rangeEndId = null;
   let galleryEditing = false;
   let searchQuery = '';
+  let searchCache = null;
+  let cachedSearchChars = 0;
   let searchQuickFilter = null; // 'pinned' | 'locked' | 'checklist' | 'attachment'
   let resultWindow = null;
   let cachedVisibleList = [];
@@ -98,20 +100,34 @@ const App = (function () {
     bindResizers();
     bindGlobalShortcuts();
 
+    let closingRequest = null;
     window.onHostEvent = async (ev, payload) => {
       if (ev === 'beforeClose') {
+        const request = payload?.request ?? 0;
+        closingRequest = request;
         const sequence = quickNoteSequence;
         document.body.inert = true;
         let ok = false;
         try {
           await Editor.finishTransfers();
+          if (payload?.stickySeq && payload.stickySeq !== desktopSync.acknowledgedEdit)
+            throw new Error('便利贴的最后一次编辑尚未接收，请检查便利贴后重试。');
           await Store.flushForUpdate();
+          if (Store.getSaveStatus().status !== 'saved') throw new Error('保存期间内容发生变化，请重试。');
           ok = true;
         } catch (e) { UI.toast('保存失败，应用将保持打开：' + e.message); }
-        finally {
-          await Bridge.call('finishCloseSave', { ok, sequence });
-          document.body.inert = false;
+        if (closingRequest !== request) return;
+        try {
+          await Bridge.call('finishCloseSave', { ok, sequence, request });
+        } finally {
+          if (closingRequest === request) {
+            document.body.inert = false;
+            closingRequest = null;
+          }
         }
+      } else if (ev === 'cancelCloseSave' && payload?.request === closingRequest) {
+        closingRequest = null;
+        document.body.inert = false;
       } else if (ev === 'desktopNoteEnabled' && payload && typeof payload.enabled === 'boolean') {
         for (const control of $$('input[name="desktopNoteEnabled"]')) control.checked = payload.enabled;
         await desktopSync.syncDesktopNote(payload.enabled);
@@ -637,10 +653,33 @@ const App = (function () {
     }
 
     if (q) {
+      // Cache only during an active search. Never serialize the index or retain protected text.
+      if (!searchCache) searchCache = new WeakMap();
       list = list.filter(n => {
-        if (n.locked) return (n.title || '').toLowerCase().includes(q);
-        return (n.plain || '').toLowerCase().includes(q) || (n.title || '').toLowerCase().includes(q);
+        const title = n.title || '';
+        const plain = n.plain || '';
+        if (n.locked) {
+          searchCache.delete(n);
+          return title.toLowerCase().includes(q);
+        }
+        let entry = searchCache.get(n);
+        if (!entry || entry.plain !== plain || entry.title !== title || entry.folderId !== n.folderId) {
+          if (entry) {
+            cachedSearchChars -= entry.plain.length + entry.title.length;
+            searchCache.delete(n);
+          }
+          entry = { plain, title, folderId: n.folderId, body: plain.toLowerCase(), heading: title.toLowerCase() };
+          if (cachedSearchChars + plain.length + title.length <= 4 * 1024 * 1024 &&
+              (!Store.hasPassword() || !Store.isFolderProtected(n.folderId))) {
+            cachedSearchChars += plain.length + title.length;
+            searchCache.set(n, entry);
+          }
+        }
+        return entry.body.includes(q) || entry.heading.includes(q);
       });
+    } else {
+      searchCache = null;
+      cachedSearchChars = 0;
     }
 
     const { sortBy, sortDir } = getActiveSort();
@@ -1032,7 +1071,7 @@ const App = (function () {
     }
   }
 
-  function updateEditorStatusBar(note) {
+  function updateEditorStatusBar(note, analyzed = false) {
     const bar = $('#editor-statusbar');
     if (!bar) return;
     if (!note || (note.locked && !Store.isUnlockedSession())) {
@@ -1040,14 +1079,18 @@ const App = (function () {
       return;
     }
     bar.hidden = false;
-    const txt = domToText($('#editor')) || '';
+    // Only freshly analyzed, unlocked notes have a complete plaintext index.
+    const reuse = analyzed && !note.locked && typeof note.plain === 'string' &&
+      Number.isFinite(note.todoTotal) && Number.isFinite(note.todoDone);
+    const txt = reuse ? note.plain : domToText($('#editor')) || '';
     const chars = txt.replace(/\s/g, '').length;
     $('#esb-words').textContent = chars + ' 字';
     const todoEl = $('#esb-todo');
-    const items = $$('#editor ul.checklist > li');
-    if (items.length) {
-      const done = items.filter(li => li.getAttribute('data-checked') === 'true').length;
-      todoEl.textContent = '待办 ' + done + '/' + items.length;
+    const items = reuse ? null : $$('#editor ul.checklist > li');
+    const total = reuse ? note.todoTotal : items.length;
+    if (total) {
+      const done = reuse ? note.todoDone : items.filter(li => li.getAttribute('data-checked') === 'true').length;
+      todoEl.textContent = '待办 ' + done + '/' + total;
       todoEl.hidden = false;
     } else {
       todoEl.hidden = true;
@@ -1322,8 +1365,11 @@ const App = (function () {
       UI.toast('无法保存笔记修改：' + e.message, { type: 'error' });
       return;
     }
-    updateDateHeader(note);
-    updateEditorStatusBar(note);
+    if (Store.getNote(note.id) !== note) return;
+    if (Editor.currentNoteId === note.id) {
+      updateDateHeader(note);
+      updateEditorStatusBar(note, true);
+    }
     refreshNoteRowInList(note);
     const newTags = (note.tags || []).join(',');
     if (oldTags !== newTags || oldAttLen !== (note.attachments || []).length ||
@@ -1587,14 +1633,15 @@ const App = (function () {
         { label: '取消', value: null },
         { label: '设好密码', primary: true, value: () => ({ pw1: pw1.value, pw2: pw2.value, hint: hint.value.trim() }) },
       ],
-      validate: v => {
+      validate: async v => {
         if (!v.pw1) return '密码不能为空';
         if (v.pw1 !== v.pw2) return '两次输入的密码不一致';
+        v.warning = (await Store.setupPassword(v.pw1, v.hint)).warning;
         return null;
       },
     });
     if (!res) return false;
-    await Store.setupPassword(res.pw1, res.hint);
+    if (res.warning) { UI.toast(res.warning, { type: 'error' }); return false; }
     UI.toast('备忘录密码已启用');
     return true;
   }
@@ -2329,6 +2376,11 @@ const App = (function () {
     if (esbShortcuts) esbShortcuts.onclick = () => openShortcutsModal();
 
     window.addEventListener('memo:save-status', (e) => {
+      // A protection change can cover a whole subtree without changing note IDs.
+      if (searchCache && Store.hasPassword() && e.detail?.status === 'saving') {
+        searchCache = null;
+        cachedSearchChars = 0;
+      }
       const saveEl = $('#esb-save');
       if (!saveEl) return;
       const st = e.detail && e.detail.status;
@@ -2338,6 +2390,14 @@ const App = (function () {
         saveEl.classList.add('is-err');
         saveEl.onclick = () => Store.flush(false);
       } else { saveEl.textContent = '已保存'; saveEl.classList.remove('is-err'); saveEl.onclick = null; }
+    });
+
+    window.addEventListener('memo:save-stalled', () => {
+      const saveEl = $('#esb-save');
+      if (!saveEl) return;
+      saveEl.textContent = '保存无响应 · 请重启应用';
+      saveEl.classList.add('is-err');
+      saveEl.onclick = null;
     });
 
     $('#lock-form').addEventListener('submit', async (e) => {

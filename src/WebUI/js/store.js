@@ -10,6 +10,7 @@ const Bridge = (function () {
   const NO_TIMEOUT_CMDS = new Set([
     'pickImages', 'pickFiles', 'importAppleNotes', 'importMarkdown',
     'exportFile', 'changeDataFolder', 'openMediaFile', 'revealMediaFile', 'saveMediaAs',
+    'saveMedia', 'saveFile', 'prepareFolderMedia', 'finishFolderMedia', 'cleanupOrphanMedia', 'retireDesktopDraft',
     'downloadUpdate', 'installUpdate', 'print',
   ]);
   const DEFAULT_TIMEOUT_MS = 30000;
@@ -21,6 +22,8 @@ const Bridge = (function () {
         const entry = pending.get(msg.reqId);
         pending.delete(msg.reqId);
         if (entry.timer) clearTimeout(entry.timer);
+        if (entry.stallTimer) clearTimeout(entry.stallTimer);
+        if (entry.dismiss) entry.dismiss();
         if (msg.ok === false) entry.reject(new Error(msg.error || 'Host error'));
         else entry.resolve(msg.data);
       } else if (msg && msg.event && window.onHostEvent) {
@@ -38,6 +41,21 @@ const Bridge = (function () {
           : (NO_TIMEOUT_CMDS.has(cmd) ? 0 : DEFAULT_TIMEOUT_MS);
         const timer = timeoutMs > 0 ? setTimeout(() => {
           if (!pending.has(reqId)) return;
+          // A timeout is not a cancellation. Keep the write queue blocked until the host
+          // confirms whether this snapshot (possibly a password change) was committed.
+          if (cmd === 'saveStore') {
+            const entry = pending.get(reqId);
+            entry.dismiss = UI.toast('尚未收到保存确认，正在等待磁盘写入完成。请勿强制退出。', { ms: 8000 });
+            // 再等 4 分钟仍无回复，就明确报错。队列继续保持阻塞，避免不同密码的快照交错写入。
+            entry.stallTimer = setTimeout(() => {
+              if (!pending.has(reqId)) return;
+              if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+                try { window.dispatchEvent(new CustomEvent('memo:save-stalled')); } catch (e) { }
+              }
+              UI.toast('保存长时间没有完成，后续修改无法写入磁盘。请复制重要内容后重启备忘录。', { type: 'error', ms: 15000 });
+            }, 240000);
+            return;
+          }
           pending.delete(reqId);
           reject(new Error('宿主响应超时 (' + cmd + ')'));
         }, timeoutMs) : null;
@@ -63,7 +81,6 @@ const Bridge = (function () {
     }
     if (cmd === 'saveStore') {
       const previous = localStorage.getItem(LS_KEY);
-      if (p.secureBackup) localStorage.removeItem(LS_BACKUP);
       try {
         localStorage.setItem(LS_KEY, p.json);
       } catch (e) {
@@ -72,8 +89,12 @@ const Bridge = (function () {
         localStorage.setItem(LS_KEY, p.json);
       }
       if (!p.preserveBackup && previous !== null) {
-        try { localStorage.setItem(LS_BACKUP, p.secureBackup ? p.json : previous); }
-        catch (e) { if (e.name !== 'QuotaExceededError') throw e; }
+        try {
+          if (p.secureBackup) localStorage.removeItem(LS_BACKUP);
+          localStorage.setItem(LS_BACKUP, p.secureBackup ? p.json : previous);
+        } catch (e) {
+          if (p.secureBackup || e.name !== 'QuotaExceededError') return { ok: true, backupWarning: true };
+        }
       }
       return { ok: true };
     }
@@ -284,6 +305,7 @@ const Store = (function () {
   const smartFolderById = new Map();
   const vaultCipherCache = new Map(); // rootFolderId -> { plainJson, vault }
   let saveQueue = Promise.resolve();
+  let saveGeneration = 0;
   let privacyRevision = 0;
   let savedPrivacyRevision = 0;
   let mediaSyncDirty = true;
@@ -478,7 +500,12 @@ const Store = (function () {
     }, base, meta);
   }
 
-  const saveDebounced = debounce(() => persistNow(), AUTO_SAVE_DEBOUNCE_MS);
+  const autoSave = debounce(() => persistNow(), AUTO_SAVE_DEBOUNCE_MS);
+  function saveDebounced() {
+    saveGeneration++;
+    if (saveStatus !== 'saving') notifySaveStatus('saving', null);
+    autoSave();
+  }
 
   function protectionRoot(folderId, foldersMap) {
     let root = null;
@@ -506,10 +533,14 @@ const Store = (function () {
 
   // Only the outermost protected folder is visible on disk.
   // Unmodified protected folders reuse their cached ciphertext to avoid re-encrypting the entire vault on every save.
-  async function writeSnapshot() {
+  async function writeSnapshot(generation, passwordChange) {
     if (!data) return;
+    if (passwordChange && passwordChange.previous !== data.lockConfig) {
+      throw new Error('密码已变更，请重新确认。');
+    }
     const revision = privacyRevision;
-    const forceMediaSync = mediaSyncDirty || revision > savedPrivacyRevision;
+    const secureBackup = !!passwordChange || revision > savedPrivacyRevision;
+    const forceMediaSync = mediaSyncDirty || secureBackup;
     const owners = new Map();
     const groups = new Map();
 
@@ -568,22 +599,33 @@ const Store = (function () {
       folders: diskFolders,
       smartFolders: data.smartFolders,
       notes: diskNotes,
-      lockConfig: data.lockConfig,
+      lockConfig: passwordChange ? passwordChange.config : data.lockConfig,
       settings: data.settings,
     };
 
     const finalizeMedia = key && forceMediaSync
-      ? await FolderMedia.prepare(Array.from(groups.values()).flatMap(g => g.notes), diskNotes, key, revision > savedPrivacyRevision)
+      ? await FolderMedia.prepare(Array.from(groups.values()).flatMap(g => g.notes), diskNotes, key, secureBackup)
       : null;
 
-    await adapter.save({ json: JSON.stringify(disk), secureBackup: revision > savedPrivacyRevision });
+    const result = await adapter.save({ json: JSON.stringify(disk), secureBackup });
     savedPrivacyRevision = revision;
-    if (finalizeMedia) {
-      await finalizeMedia();
-      mediaSyncDirty = false;
-    } else if (!key) {
-      mediaSyncDirty = false;
+    // Only publish the candidate configuration after the primary store commits.
+    // Failures in subsequent media work must not roll it back.
+    if (passwordChange) {
+      data.lockConfig = passwordChange.config;
+      passwordChange.committed = true;
+      if (passwordChange.setupKey) {
+        await FolderMedia.unlock(passwordChange.setupKey);
+        sessionVaultKey = passwordChange.setupKey;
+        resetIdleLockTimer(true);
+      }
     }
+    if (finalizeMedia) {
+      mediaSyncDirty = true;
+      await finalizeMedia();
+    }
+    if (generation === saveGeneration) mediaSyncDirty = false;
+    if (result && result.backupWarning) throw new Error('自动备份未能更新，请检查存储空间或权限。');
     return disk;
   }
 
@@ -597,14 +639,21 @@ const Store = (function () {
     }
   }
 
-  function persistNow(requireSuccess = false) {
+  function persistNow(requireSuccess = false, passwordChange = null) {
+    autoSave.cancel();
+    const generation = ++saveGeneration;
     notifySaveStatus('saving', null);
-    const saving = saveQueue.then(writeSnapshot).then(res => {
-      notifySaveStatus('saved', null);
+    const saving = saveQueue.then(() => {
+      // A queued autosave may already be obsolete by the time a slow write returns.
+      if (!requireSuccess && generation !== saveGeneration) return;
+      return writeSnapshot(generation, passwordChange);
+    }).then(res => {
+      if (generation === saveGeneration) notifySaveStatus('saved', null);
       return res;
     });
     saveQueue = saving.catch(e => {
       console.error('Save failed:', e);
+      if (generation !== saveGeneration) return;
       notifySaveStatus('error', e);
       if (!requireSuccess && typeof UI !== 'undefined' && UI.toast) {
         UI.toast('保存失败，请检查磁盘空间或文件占用', {
@@ -632,7 +681,6 @@ const Store = (function () {
   async function flushForUpdate() {
     if (!data) throw new Error('笔记仍在加载，请稍后再试。');
     await finishEncryptedEdits();
-    saveDebounced.cancel();
     return persistNow(true);
   }
 
@@ -757,13 +805,27 @@ const Store = (function () {
   function isUnlockedSession() { return !!sessionVaultKey; }
   function getPasswordHint() { return (data && data.lockConfig && data.lockConfig.hint) || ''; }
 
+  async function savePassword(previous, config, setupKey) {
+    const change = { previous, config, setupKey, committed: false };
+    try {
+      await persistNow(true, change);
+      return { warning: '' };
+    } catch (e) {
+      if (change.committed) {
+        const message = setupKey && !sessionVaultKey
+          ? '新密码已生效，但附件会话未就绪，请重新解锁：'
+          : '新密码已生效，但后续处理失败：';
+        return { warning: message + e.message };
+      }
+      throw new Error('密码未保存：' + e.message);
+    }
+  }
+
   async function setupPassword(password, hint) {
+    const previous = data.lockConfig;
+    if (previous) throw new Error('已设置密码，请使用更改密码。');
     const res = await CryptoBox.createVault(password, hint);
-    await FolderMedia.unlock(res.vaultKey);
-    data.lockConfig = res.config;
-    sessionVaultKey = res.vaultKey;
-    resetIdleLockTimer(true);
-    await persistNow(true);
+    return savePassword(previous, res.config, res.vaultKey);
   }
 
   async function openFolderVaults(key) {
@@ -814,12 +876,19 @@ const Store = (function () {
   }
 
   async function changePassword(oldPw, newPw, newHint) {
-    const vk = await CryptoBox.unlockVault(oldPw, data.lockConfig);
-    await openFolderVaults(vk);
-    data.lockConfig = await CryptoBox.rewrapVault(vk, newPw, newHint);
-    // The previous backup still wraps the same vault key with the old password.
-    privacyRevision++;
-    await persistNow(true);
+    const previous = data.lockConfig;
+    let vk;
+    try {
+      vk = await CryptoBox.unlockVault(oldPw, previous);
+    } catch (e) {
+      if (e.name !== 'OperationError') throw new Error('无法读取密码配置，请检查笔记库。');
+      const error = new Error('当前密码不正确或密码数据已损坏。');
+      error.code = 'PASSWORD_INVALID';
+      throw error;
+    }
+    // Rewrap the same key without opening sealed folders or changing the session.
+    const config = await CryptoBox.rewrapVault(vk, newPw, newHint);
+    return savePassword(previous, config);
   }
 
   function lockSessionNow() {
@@ -978,14 +1047,14 @@ const Store = (function () {
 
   function maybePushHistory(note, prevHtml, newHtml, force) {
     if (!note || note.locked || !prevHtml || prevHtml === newHtml) return;
-    const prevTxt = htmlToText(prevHtml).trim();
-    if (!prevTxt) return;
-    note.history = Array.isArray(note.history) ? note.history : [];
-    const last = note.history[0];
+    const last = Array.isArray(note.history) && note.history[0];
     if (last && last.html === prevHtml) return;
     const now = Date.now();
     const diffLen = Math.abs((newHtml || '').length - prevHtml.length);
     if (!force && last && (now - last.ts) < SNAPSHOT_INTERVAL && diffLen < 120) return;
+    const prevTxt = (typeof note.plain === 'string' ? note.plain : htmlToText(prevHtml)).trim();
+    if (!prevTxt) return;
+    if (!Array.isArray(note.history)) note.history = [];
     note.history.unshift({
       ts: note.modified || now,
       html: prevHtml,
@@ -1491,7 +1560,7 @@ const Store = (function () {
     get appVersion() { return appVersion; },
     setDataPath(p) { if (p) dataPath = p; },
     save: saveDebounced,
-    flush: persistNow,
+    flush: requireSuccess => persistNow(requireSuccess),
     getSaveStatus() { return { status: saveStatus, error: lastSaveError }; },
     backlinksFor,
     flushForUpdate,

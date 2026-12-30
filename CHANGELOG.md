@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.1] - 2026-12-30
+
+### Data safety
+- Uninstall removes matching program files from an embedded hash manifest. Optional data removal checks library identity and preserves unrelated files. Migration requires a separate empty destination and serializes attachment writes with the directory switch.
+- Password changes take effect only after the primary save succeeds. A failed primary replacement restores the previous recovery copy. Errors after commit are reported separately.
+- Sticky notes share the main save queue and track acknowledgements by note and edit. Exit waits for pending sticky edits, and canceled exits ignore stale replies.
+- HTML and Markdown exports turn remote images into links. HTML embeds available local images and restricts network loading.
+
+### Editing and Windows
+- Find and replace handles all matches, including large single paragraphs, while rendering highlights in batches. Improved IME, AltGraph, screen reader and intranet link handling.
+- Reduced repeated full-document scans and redundant saves. Global search reuses a bounded, in-memory index during an active search. Undo and redo retain asynchronous web card results.
+- Window placement writes are coalesced outside the UI thread. A second launch requests activation of the existing main window.
+- Windows shutdown and installer-requested exits no longer wait on a sticky note that declined to close. A crashed or disabled sticky note no longer stalls exit.
+- Link checks block only junctions and symbolic links, so OneDrive folders remain usable. A data folder holding only first-run window state can be reused on reinstall and is removed on uninstall.
+- Updates work for installs at a drive root. A save that never answers is reported as failed and asks for a restart. The uninstall data checkbox shows the path on its own line.
+
+### Build
+- Pinned workflow actions and isolated release write access from read-only testing and packaging. Release tags must match VERSION.
+
 ## [0.1.0] - 2026-12-12
 
 ### Local storage and privacy

@@ -4,6 +4,7 @@ using System.Drawing;
 using System.IO;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -12,11 +13,13 @@ namespace MemoV2
 {
     internal sealed class StoreRepository
     {
-        public const string DesktopDraftFile = "desktop-sticky.txt";
+        public const string DesktopDraftFile = StoragePaths.DesktopDraftFile;
 
         readonly string baseDir;
         readonly string storageCfgPath;
         readonly object ioLock = new object();
+        int windowStateRevision;
+        readonly SemaphoreSlim writeGate = new SemaphoreSlim(1, 1);
 
         public string DataDir { get; private set; }
         public string MediaDir { get; private set; }
@@ -98,27 +101,41 @@ namespace MemoV2
             }
         }
 
+        // Resolve MediaDir inside the operation, never before waiting for a migration.
+        internal async Task<T> RunWriteAsync<T>(Func<T> operation)
+        {
+            await writeGate.WaitAsync().ConfigureAwait(false);
+            try { return await Task.Run(operation).ConfigureAwait(false); }
+            finally { writeGate.Release(); }
+        }
+
+        internal Task RunWriteAsync(Action operation)
+        {
+            return RunWriteAsync(delegate { operation(); return true; });
+        }
+
         void SaveConfiguredDataDir(string newDir)
         {
             bool registered = false;
-            try
+            using (RegistryKey k = Registry.CurrentUser.OpenSubKey(Program.RegKeyPath))
             {
-                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(Program.RegKeyPath))
+                registered = k != null && string.Equals(Program.NormalizeDir(Convert.ToString(k.GetValue("InstallDir", ""))),
+                    this.baseDir, StringComparison.OrdinalIgnoreCase);
+            }
+            // Installed copies read HKCU first. If this write fails, the directory must not switch.
+            if (registered)
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(Program.RegKeyPath, true))
                 {
-                    registered = k != null && string.Equals(Program.NormalizeDir(Convert.ToString(k.GetValue("InstallDir", ""))),
-                        this.baseDir, StringComparison.OrdinalIgnoreCase);
-                }
-                if (registered)
-                {
-                    using (RegistryKey k = Registry.CurrentUser.OpenSubKey(Program.RegKeyPath, true))
-                        if (k != null) k.SetValue("DataDir", newDir, RegistryValueKind.String);
+                    if (k == null) throw new IOException("未能保存数据目录设置，请重试。");
+                    k.SetValue("DataDir", newDir, RegistryValueKind.String);
                 }
             }
-            catch { }
 
             string temp = this.storageCfgPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
+                StoragePaths.RequireDirectPath(storageCfgPath);
                 Dictionary<string, object> cfg = new Dictionary<string, object>();
                 cfg["dataDir"] = newDir;
                 WriteAllTextDurable(temp, NewJson().Serialize(cfg));
@@ -127,6 +144,7 @@ namespace MemoV2
             }
             catch (IOException) { if (!registered) throw; }
             catch (UnauthorizedAccessException) { if (!registered) throw; }
+            catch (System.Security.SecurityException) { if (!registered) throw; }
             finally { try { if (File.Exists(temp)) File.Delete(temp); } catch { } }
         }
 
@@ -194,15 +212,48 @@ namespace MemoV2
                 try
                 {
                     WriteAllTextDurable(tmp, content);
-                    if (secureBackup)
+                    // Keep a handle to the old backup, not a plaintext rollback file on disk.
+                    // Windows preserves the old bytes through replacement until we close it.
+                    using (FileStream previous = secureBackup && File.Exists(BackupPath)
+                        ? new FileStream(BackupPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete)
+                        : null)
                     {
-                        // Do not rotate the old plaintext store into the recovery copy.
-                        WriteAllTextDurable(backupTmp, content);
-                        if (File.Exists(BackupPath)) File.Replace(backupTmp, BackupPath, null, true);
-                        else File.Move(backupTmp, BackupPath);
+                        if (secureBackup)
+                        {
+                            WriteAllTextDurable(backupTmp, content);
+                            if (previous != null) File.Replace(backupTmp, BackupPath, null, true);
+                            else File.Move(backupTmp, BackupPath);
+                        }
+                        try
+                        {
+                            if (File.Exists(StorePath)) File.Replace(tmp, StorePath, secureBackup || preserveBackup ? null : BackupPath, true);
+                            else File.Move(tmp, StorePath);
+                        }
+                        catch (Exception saveError)
+                        {
+                            if (!secureBackup) throw;
+                            try
+                            {
+                                // Free the failed candidate's space before restoring the recovery copy.
+                                File.Delete(tmp);
+                                if (previous == null) File.Delete(BackupPath);
+                                else
+                                {
+                                    using (var output = new FileStream(backupTmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                                    {
+                                        previous.CopyTo(output);
+                                        output.Flush(true);
+                                    }
+                                    File.Replace(backupTmp, BackupPath, null, true);
+                                }
+                            }
+                            catch (Exception rollbackError)
+                            {
+                                throw new IOException("主库保存失败，自动备份也未能还原：" + rollbackError.Message, saveError);
+                            }
+                            throw;
+                        }
                     }
-                    if (File.Exists(StorePath)) File.Replace(tmp, StorePath, secureBackup || preserveBackup ? null : BackupPath, true);
-                    else File.Move(tmp, StorePath);
                 }
                 finally
                 {
@@ -219,31 +270,32 @@ namespace MemoV2
         {
             lock (ioLock)
             {
+                newDir = StoragePaths.Normalize(newDir);
+                StoragePaths.ValidateMigration(baseDir, DataDir, newDir);
+                StoragePaths.RequireDirectPath(MediaDir);
                 string newMedia = Path.Combine(newDir, "media");
-                string targetStore = Path.Combine(newDir, "store.json");
-                string targetBackup = Path.Combine(newDir, "store.backup.json");
-                if (newDir.Equals(MediaDir, StringComparison.OrdinalIgnoreCase) ||
-                    newDir.StartsWith(MediaDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                    throw new IOException("请选择当前附件目录以外的位置。");
-                if (File.Exists(targetStore) || File.Exists(targetBackup) || File.Exists(Path.Combine(newDir, DesktopDraftFile)) ||
-                    (Directory.Exists(newMedia) && Directory.GetFileSystemEntries(newMedia).Length != 0))
-                    throw new IOException("目标目录已有笔记库或附件。请选择空文件夹，以保留两处的数据。");
-
                 Directory.CreateDirectory(newMedia);
                 List<string> copied = new List<string>();
                 string temp = Path.Combine(newDir, ".memo-migration-" + Guid.NewGuid().ToString("N") + ".tmp");
                 try
                 {
                     List<string> sources = new List<string>();
-                    if (Directory.Exists(MediaDir)) sources.AddRange(Directory.GetFiles(MediaDir));
-                    if (File.Exists(BackupPath)) sources.Add(BackupPath);
-                    string draftPath = Path.Combine(DataDir, DesktopDraftFile);
-                    if (File.Exists(draftPath)) sources.Add(draftPath);
-                    if (File.Exists(WinStatePath)) sources.Add(WinStatePath);
-                    if (File.Exists(StorePath)) sources.Add(StorePath);
+                    // Enumerate rather than treating inaccessible files as missing.
+                    foreach (string path in Directory.GetFiles(MediaDir))
+                        if (StoragePaths.IsMediaFile(Path.GetFileName(path))) sources.Add(path);
+                    foreach (string path in Directory.GetFiles(DataDir))
+                    {
+                        string name = Path.GetFileName(path);
+                        if (name.Equals("store.json", StringComparison.OrdinalIgnoreCase) ||
+                            name.Equals("store.backup.json", StringComparison.OrdinalIgnoreCase) ||
+                            name.Equals("window.json", StringComparison.OrdinalIgnoreCase) ||
+                            name.Equals(DesktopDraftFile, StringComparison.OrdinalIgnoreCase))
+                            sources.Add(path);
+                    }
 
                     foreach (string source in sources)
                     {
+                        StoragePaths.RequireDirectPath(source);
                         string parent = string.Equals(Path.GetDirectoryName(source), MediaDir, StringComparison.OrdinalIgnoreCase)
                             ? newMedia : newDir;
                         string destination = Path.Combine(parent, Path.GetFileName(source));
@@ -264,6 +316,7 @@ namespace MemoV2
                     {
                         try { if (File.Exists(path)) File.Delete(path); } catch { }
                     }
+                    try { Directory.Delete(newMedia); } catch { }
                     throw;
                 }
                 finally
@@ -334,7 +387,7 @@ namespace MemoV2
             catch { }
         }
 
-        public void SaveWindowBounds(Form form, DesktopNoteLayout desktopLayout)
+        public void SaveWindowBounds(Form form, DesktopNoteLayout desktopLayout, bool flush = false)
         {
             try
             {
@@ -347,18 +400,6 @@ namespace MemoV2
                     s["w"] = b.Width;
                     s["h"] = b.Height;
                 }
-                else if (File.Exists(WinStatePath))
-                {
-                    try
-                    {
-                        Dictionary<string, object> prev = NewJson().Deserialize<Dictionary<string, object>>(File.ReadAllText(WinStatePath, Encoding.UTF8));
-                        if (prev != null && prev.ContainsKey("x") && prev.ContainsKey("y") && prev.ContainsKey("w") && prev.ContainsKey("h"))
-                        {
-                            s["x"] = prev["x"]; s["y"] = prev["y"]; s["w"] = prev["w"]; s["h"] = prev["h"];
-                        }
-                    }
-                    catch { }
-                }
                 s["max"] = (form.WindowState == FormWindowState.Maximized);
                 s["desktopMonitor"] = desktopLayout.Monitor;
                 s["desktopRight"] = desktopLayout.Right;
@@ -368,20 +409,45 @@ namespace MemoV2
                 s["desktopYRatio"] = desktopLayout.YRatio;
                 s["desktopWidth"] = desktopLayout.Width;
                 s["desktopHeight"] = desktopLayout.Height;
-                string payload = NewJson().Serialize(s);
-                lock (ioLock)
+                // Capture WinForms state on the UI thread; never pass controls to the worker.
+                int revision = Interlocked.Increment(ref windowStateRevision);
+                if (flush) WriteWindowState(s, revision, true);
+                else Task.Delay(250).ContinueWith(delegate { WriteWindowState(s, revision, false); }, TaskScheduler.Default);
+            }
+            catch (ObjectDisposedException) { }
+        }
+
+        void WriteWindowState(Dictionary<string, object> s, int revision, bool flush)
+        {
+            // A forced exit must not wait indefinitely for a stalled library save.
+            if (revision != Volatile.Read(ref windowStateRevision) ||
+                !Monitor.TryEnter(ioLock, flush ? 300 : Timeout.Infinite)) return;
+            try
+            {
+                if (revision != Volatile.Read(ref windowStateRevision)) return;
+                if (!s.ContainsKey("x") && File.Exists(WinStatePath))
                 {
-                    string tmp = WinStatePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
                     try
                     {
-                        WriteAllTextDurable(tmp, payload);
-                        if (File.Exists(WinStatePath)) File.Replace(tmp, WinStatePath, null, true);
-                        else File.Move(tmp, WinStatePath);
+                        var prev = NewJson().Deserialize<Dictionary<string, object>>(File.ReadAllText(WinStatePath, Encoding.UTF8));
+                        if (prev != null && prev.ContainsKey("x") && prev.ContainsKey("y") && prev.ContainsKey("w") && prev.ContainsKey("h"))
+                        {
+                            s["x"] = prev["x"]; s["y"] = prev["y"]; s["w"] = prev["w"]; s["h"] = prev["h"];
+                        }
                     }
-                    finally { try { if (File.Exists(tmp)) File.Delete(tmp); } catch { } }
+                    catch { }
                 }
+                string tmp = WinStatePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    WriteAllTextDurable(tmp, NewJson().Serialize(s));
+                    if (File.Exists(WinStatePath)) File.Replace(tmp, WinStatePath, null, true);
+                    else File.Move(tmp, WinStatePath);
+                }
+                finally { try { if (File.Exists(tmp)) File.Delete(tmp); } catch { } }
             }
             catch { }
+            finally { Monitor.Exit(ioLock); }
         }
     }
 }

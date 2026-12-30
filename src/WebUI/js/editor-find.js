@@ -3,8 +3,15 @@
 
 const EditorFind = (function () {
   function create(opts) {
-    let findHits = []; // Array of { spans: HTMLElement[] }
+    const PAGE_SIZE = 400;
+    // Matches use offsets in unwrapped text nodes. Only the visible batch gets spans.
+    let findHits = [];
     let findIdx = -1;
+    let pageStart = -1;
+    let pageSpans = [];
+    let currentSpans = [];
+    let timer = 0;
+    let composing = false;
     let matchCase = false;
     let wholeWord = false;
     let useRegex = false;
@@ -12,13 +19,23 @@ const EditorFind = (function () {
     function init() {
       const inp = $('#find-input');
       const repRow = $('#replace-row');
-      inp.addEventListener('input', () => run(inp.value));
+      function scheduleFind() {
+        clear();
+        if (inp.value && !$('#findbar').hidden) timer = setTimeout(() => run(inp.value), 80);
+      }
+      inp.addEventListener('compositionstart', () => { composing = true; clear(); });
+      inp.addEventListener('compositionend', () => { composing = false; scheduleFind(); });
+      inp.addEventListener('input', e => {
+        if (!composing && !e.isComposing) scheduleFind();
+      });
       inp.addEventListener('keydown', (e) => {
+        if (composing || e.isComposing) return;
         if (e.key === 'Enter' || e.key === 'F3') { e.preventDefault(); step(e.shiftKey ? -1 : 1); }
         else if (e.key === 'Escape') { e.preventDefault(); close(); }
       });
       $('#replace-input').addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') { e.preventDefault(); replaceOne(); }
+        if (e.isComposing) return;
+        if (e.key === 'Enter') { e.preventDefault(); replace(false); }
         else if (e.key === 'Escape') { e.preventDefault(); close(); }
       });
       const bindOpt = (id, getter, setter) => {
@@ -41,11 +58,11 @@ const EditorFind = (function () {
       $('#find-next').onclick = () => step(1);
       $('#find-toggle-replace').onclick = () => { repRow.hidden = !repRow.hidden; if (!repRow.hidden) $('#replace-input').focus(); };
       $('#find-done').onclick = () => close();
-      $('#replace-one').onclick = () => replaceOne();
-      $('#replace-all').onclick = () => replaceAll();
+      $('#replace-one').onclick = () => replace(false);
+      $('#replace-all').onclick = () => replace(true);
 
       document.addEventListener('keydown', (e) => {
-        if (e.key === 'F3' && !e.defaultPrevented && !$('#findbar').hidden) {
+        if (e.key === 'F3' && !e.defaultPrevented && !e.isComposing && !$('#findbar').hidden) {
           e.preventDefault();
           step(e.shiftKey ? -1 : 1);
         }
@@ -76,15 +93,28 @@ const EditorFind = (function () {
 
     function close() {
       $('#findbar').hidden = true;
+      composing = false;
       clear();
-      $('#find-count').textContent = '';
     }
 
     function clear() {
+      clearTimeout(timer);
+      timer = 0;
+      clearPage();
+      findHits = [];
+      findIdx = -1;
+      $('#find-count').textContent = '';
+    }
+
+    function clearPage() {
+      if (pageStart < 0) return;
+      pageStart = -1;
+      pageSpans = [];
+      currentSpans = [];
       const el = opts.getEl();
       if (!el) return;
       const spans = $$('span.find-hit', el);
-      if (!spans.length) { findHits = []; findIdx = -1; return; }
+      if (!spans.length) return;
       opts.setSuppressInput(true);
       // 移动文本节点会把落在其中的光标重置到 span 前；先记下选区，拆完 span 后再恢复，最后再合并文本节点。
       const sel = window.getSelection();
@@ -105,8 +135,6 @@ const EditorFind = (function () {
       }
       parents.forEach(p => { if (p.isConnected) p.normalize(); });
       opts.setSuppressInput(false);
-      findHits = [];
-      findIdx = -1;
     }
 
     function buildRegex(q) {
@@ -116,169 +144,159 @@ const EditorFind = (function () {
       return new RegExp(pat, inNote && matchCase ? 'gu' : 'giu');
     }
 
-    // 把一个查找范围拆成若干段连续文本：<br> 和嵌套列表处断开，嵌套列表项由自己的范围单独查找，
-    // 这样匹配不会跨行、跨列表项，嵌套项也不会被重复计数。
-    function collectBlockTextRuns(block) {
-      const runs = [];
-      let cur = [];
-      const flush = () => { if (cur.length) runs.push(cur); cur = []; };
-      (function walk(node) {
-        for (let c = node.firstChild; c; c = c.nextSibling) {
-          if (c.nodeType === 3) {
-            if (c.nodeValue.length) cur.push(c);
+    function collectMatches(el, re) {
+      let segments = [];
+      let text = '';
+      function flush() {
+        if (!text) return;
+        let i = 0;
+        // Both the regex and text segments advance monotonically, even across inline tags.
+        for (const match of text.matchAll(re)) {
+          if (!match[0].length) continue;
+          const end = match.index + match[0].length;
+          while (segments[i].end <= match.index) i++;
+          const parts = [];
+          for (let j = i; j < segments.length && segments[j].start < end; j++) {
+            const seg = segments[j];
+            parts.push({
+              node: seg.node,
+              start: Math.max(0, match.index - seg.start),
+              end: Math.min(end, seg.end) - seg.start,
+            });
+          }
+          findHits.push(parts);
+        }
+        segments = [];
+        text = '';
+      }
+      function walk(parent) {
+        for (let c = parent.firstChild; c; c = c.nextSibling) {
+          if (c.nodeType === 3 && c.length) {
+            segments.push({ node: c, start: text.length, end: text.length + c.length });
+            text += c.nodeValue;
           } else if (c.nodeType === 1) {
-            if (c.tagName === 'BR') { flush(); continue; }
-            if (c.tagName === 'UL' || c.tagName === 'OL') { flush(); continue; }
-            if (c.getAttribute('contenteditable') === 'false' ||
-                c.classList.contains('sec-fold-gutter') ||
-                c.classList.contains('att-card') ||
-                c.classList.contains('link-card') ||
-                c.classList.contains('math-res')) continue;
+            if (c.matches('br, hr, img, [contenteditable="false"], .sec-fold-gutter, .att-card, .link-card, .math-res')) {
+              flush();
+              continue;
+            }
+            const block = /^(DIV|P|H[1-6]|UL|OL|LI|BLOCKQUOTE|PRE|TABLE|TR|TH|TD)$/.test(c.tagName);
+            if (block) flush();
             walk(c);
+            if (block) flush();
           }
         }
-      })(block);
+      }
+      walk(el);
       flush();
-      return runs;
     }
 
     function run(query) {
       clear();
       const el = opts.getEl();
       const q = String(query || '');
-      if (!el || !q) { $('#find-count').textContent = ''; return; }
+      if (!el || !q || composing) return;
       let re;
       try { re = buildRegex(q); }
       catch (e) { $('#find-count').textContent = '正则无效'; return; }
 
-      opts.setSuppressInput(true);
-      const scopes = [];
-      for (const child of Array.from(el.children)) {
-        if (child.tagName === 'UL' || child.tagName === 'OL') {
-          $$('li', child).forEach(li => scopes.push(li));
-        } else if (child.tagName === 'TABLE') {
-          $$('td, th', child).forEach(cell => scopes.push(cell));
-        } else {
-          scopes.push(child);
-        }
-      }
+      // clearPage merges split text back into each original first node. Normalize
+      // pre-existing adjacent text first so that offsets survive page changes.
+      el.normalize();
+      collectMatches(el, re);
+      findIdx = findHits.length ? 0 : -1;
+      highlightCurrent();
+    }
 
-      for (const nodes of scopes.flatMap(collectBlockTextRuns)) {
-        // Build combined text and offset map across inline tags (<b>, <i>, <mark>, etc.)
-        const segs = [];
-        let full = '';
-        for (const tn of nodes) {
-          const start = full.length;
-          full += tn.nodeValue;
-          segs.push({ node: tn, start, end: full.length });
-        }
-        const matches = [];
-        // matchAll advances by a full Unicode code point after a zero-width match.
-        for (const m of full.matchAll(re)) {
-          if (!m[0].length) continue;
-          matches.push({ start: m.index, end: m.index + m[0].length });
-          if (matches.length >= 2000) break;
-        }
-        if (!matches.length) continue;
-
-        // Wrap matches from right to left so earlier offsets remain intact
-        const blockHits = [];
-        for (let mi = matches.length - 1; mi >= 0; mi--) {
-          const { start, end } = matches[mi];
-          const hitSpans = [];
-          for (let si = segs.length - 1; si >= 0; si--) {
-            const seg = segs[si];
-            if (seg.end <= start || seg.start >= end) continue;
-            const localStart = Math.max(0, start - seg.start);
-            const localEnd = Math.min(seg.node.nodeValue.length, end - seg.start);
-            if (localStart >= localEnd) continue;
-            let target = seg.node;
-            if (localEnd < target.nodeValue.length) target.splitText(localEnd);
-            if (localStart > 0) target = target.splitText(localStart);
-            const sp = h('span', { class: 'find-hit' });
-            target.parentNode.insertBefore(sp, target);
-            sp.appendChild(target);
-            hitSpans.unshift(sp);
-          }
-          if (hitSpans.length) blockHits.unshift({ spans: hitSpans });
-        }
-        blockHits.forEach(bh => findHits.push(bh));
-      }
-      opts.setSuppressInput(false);
-      if (findHits.length) {
-        findIdx = 0;
-        highlightCurrent();
-      } else {
-        $('#find-count').textContent = '0 项';
+    function paintPage(start) {
+      clearPage();
+      pageStart = start;
+      const end = Math.min(start + PAGE_SIZE, findHits.length);
+      // Work right to left so splitting a text node preserves earlier offsets.
+      for (let i = end - 1; i >= start; i--) {
+        pageSpans[i - start] = findHits[i].map(part => {
+          let target = part.node;
+          if (part.end < target.length) target.splitText(part.end);
+          if (part.start) target = target.splitText(part.start);
+          const span = h('span', { class: 'find-hit' });
+          target.parentNode.insertBefore(span, target);
+          span.appendChild(target);
+          return span;
+        });
       }
     }
 
     function highlightCurrent() {
-      findHits.forEach((hit, i) => hit.spans.forEach(sp => sp.classList.toggle('current', i === findIdx)));
-      const cur = findHits[findIdx];
-      if (cur && cur.spans[0]) {
-        const hiddenParent = cur.spans[0].closest('.sec-hidden');
-        if (hiddenParent) {
-          if (opts.expandSectionForNode) opts.expandSectionForNode(cur.spans[0]);
-          else if (opts.expandAllSections) opts.expandAllSections();
-        }
-        cur.spans[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
-        $('#find-count').textContent = (findIdx + 1) + ' / ' + findHits.length;
-      }
+      if (findIdx < 0) { $('#find-count').textContent = '0 项'; return; }
+      const start = Math.floor(findIdx / PAGE_SIZE) * PAGE_SIZE;
+      if (start !== pageStart) paintPage(start);
+      currentSpans.forEach(sp => sp.classList.remove('current'));
+      currentSpans = pageSpans[findIdx - start];
+      currentSpans.forEach(sp => sp.classList.add('current'));
+      const first = currentSpans[0];
+      if (first.closest('.sec-hidden')) opts.expandSectionForNode(first);
+      first.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      $('#find-count').textContent = (findIdx + 1) + ' / ' + findHits.length;
     }
 
     function step(delta) {
-      if (!findHits.length) return;
+      if (timer) run($('#find-input').value);
+      if (composing || !findHits.length) return;
       findIdx = (findIdx + delta + findHits.length) % findHits.length;
       highlightCurrent();
     }
 
-    function replaceHit(hit, rep) {
-      if (!hit || !hit.spans.length) return;
-      const first = hit.spans[0];
-      if (!first.isConnected) return;
-      first.replaceWith(document.createTextNode(rep));
-      for (let i = 1; i < hit.spans.length; i++) {
-        if (hit.spans[i].isConnected) hit.spans[i].remove();
-      }
-    }
-
-    function replaceOne() {
-      if (opts.isReadOnly() || !findHits.length || findIdx < 0) return;
-      const hit = findHits[findIdx];
+    function replace(all) {
+      if (opts.isReadOnly() || composing) return;
+      if (timer) run($('#find-input').value);
+      if (!findHits.length) return;
+      clearPage();
       const rep = $('#replace-input').value;
-      opts.setSuppressInput(true);
-      replaceHit(hit, rep);
-      findHits.splice(findIdx, 1);
-      opts.setSuppressInput(false);
-      opts.emitChange();
-      if (findHits.length) {
-        findIdx = findIdx % findHits.length;
-        highlightCurrent();
-      } else {
+      const hits = all ? findHits : [findHits[findIdx]];
+      const edits = new Map();
+      const el = opts.getEl();
+      // Assemble one replacement per text node, keeping each match's first style.
+      // This also handles matches outside the currently highlighted batch.
+      for (const hit of hits) {
+        for (const part of hit) {
+          const { node, start, end } = part;
+          let edit = edits.get(node);
+          if (!edit) {
+            edit = { text: node.data, chunks: [], cursor: 0 };
+            edits.set(node, edit);
+          }
+          if (!el.contains(node) || end > edit.text.length) { run($('#find-input').value); return; }
+          if (start > edit.cursor) edit.chunks.push(edit.text.slice(edit.cursor, start));
+          if (part === hit[0]) edit.chunks.push(rep);
+          edit.cursor = end;
+        }
+      }
+      for (const [node, edit] of edits) {
+        edit.chunks.push(edit.text.slice(edit.cursor));
+        const value = edit.chunks.join('');
+        if (!all) {
+          // Only subsequent hits beginning in this node can have shifted.
+          const delta = value.length - edit.text.length;
+          for (let i = findIdx + 1; i < findHits.length && findHits[i][0].node === node; i++) {
+            findHits[i][0].start += delta;
+            findHits[i][0].end += delta;
+          }
+        }
+        node.data = value;
+      }
+      if (all) {
+        $('#find-count').textContent = '已替换 ' + hits.length + ' 处';
+        findHits = [];
         findIdx = -1;
-        $('#find-count').textContent = '0 项';
+      } else {
+        findHits.splice(findIdx, 1);
+        findIdx = findHits.length ? findIdx % findHits.length : -1;
       }
-    }
-
-    function replaceAll() {
-      if (opts.isReadOnly() || !findHits.length) return;
-      const rep = $('#replace-input').value;
-      const n = findHits.length;
-      opts.setSuppressInput(true);
-      findHits.forEach(hit => replaceHit(hit, rep));
-      opts.setSuppressInput(false);
-      findHits = [];
-      findIdx = -1;
-      $('#find-count').textContent = '已替换 ' + n + ' 处';
       opts.emitChange();
+      if (!all) highlightCurrent();
     }
 
     function onEditorInput() {
-      if (findHits.length) {
-        clear();
-        $('#find-count').textContent = '';
-      }
+      if (findHits.length || timer) clear();
     }
 
     return { init, open, close, clear, run, onEditorInput };

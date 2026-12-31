@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.3] - 2026-12-31
+
+### Editing
+- Tab no longer moves focus around the main window. The editor, sticky notes, menus and dialogs keep their own Tab handling.
+
 ## [0.1.2] - 2026-12-31
 
 ### Storage

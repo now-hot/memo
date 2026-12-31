@@ -2560,6 +2560,8 @@ const App = (function () {
     document.addEventListener('keydown', async (e) => {
       if ($('#modal-layer').firstChild) return;
       if (typeof MediaViewer !== 'undefined' && MediaViewer.isOpen()) return;
+      // 主界面不使用 Tab 切换焦点；编辑器等自行处理 Tab 的组件已先 preventDefault
+      if (e.key === 'Tab') { e.preventDefault(); return; }
       if (e.key === 'Escape' && Store.settings.viewMode === 'gallery' && galleryEditing && !UI.isMenuOpen() && $('#findbar').hidden) {
         e.preventDefault();
         $('#btn-back').click();

@@ -308,6 +308,8 @@ const Store = (function () {
   let saveGeneration = 0;
   let privacyRevision = 0;
   let savedPrivacyRevision = 0;
+  // 隐私变更已提交，但宿主没能删掉旧的明文副本（store.json 等）。之后每次保存都带 secureBackup 重试，直到成功。
+  let legacyCleanupPending = false;
   let mediaSyncDirty = true;
   let locking = null;
   let idleTimer = null;
@@ -539,7 +541,7 @@ const Store = (function () {
       throw new Error('密码已变更，请重新确认。');
     }
     const revision = privacyRevision;
-    const secureBackup = !!passwordChange || revision > savedPrivacyRevision;
+    const secureBackup = !!passwordChange || revision > savedPrivacyRevision || legacyCleanupPending;
     const forceMediaSync = mediaSyncDirty || secureBackup;
     const owners = new Map();
     const groups = new Map();
@@ -564,18 +566,40 @@ const Store = (function () {
       groups.get(owner.id).notes.push(note);
     }
 
-    const diskFolders = [];
+    // 后面要 await 加密和附件准备，期间界面仍可修改 data。在第一次 await 之前同步定格要写盘的内容，
+    // 否则中途移进加锁文件夹的笔记会以明文写进公开部分。
     const key = sessionVaultKey;
+    const plan = [];
     for (const folder of data.folders) {
       const owner = owners.get(folder.id);
       if (owner && owner !== folder) continue;
       if (!owner || owner.vault) {
-        diskFolders.push(folder);
+        plan.push({ folder: JSON.parse(JSON.stringify(folder)) });
         continue;
       }
       if (!key) throw new Error('请先解锁文件夹。');
-      const group = groups.get(folder.id);
-      const plainJson = JSON.stringify(group);
+      plan.push({
+        folder: { id: folder.id, name: folder.name, parentId: folder.parentId, system: !!folder.system },
+        plainJson: JSON.stringify(groups.get(folder.id)),
+      });
+    }
+    // 笔记用浅拷贝：字段都是整体替换的，history 另拷一份。保留 enc 对象引用，FolderMedia 按它缓存解密结果。
+    const copyNote = n => ({ ...n, history: Array.isArray(n.history) ? n.history.slice() : n.history });
+    const frozenNotes = diskNotes.map(copyNote);
+    const frozenPrivateNotes = Array.from(groups.values()).flatMap(g => g.notes.map(copyNote));
+    const frozenRest = JSON.parse(JSON.stringify({
+      version: data.version || 2,
+      smartFolders: data.smartFolders,
+      lockConfig: passwordChange ? passwordChange.config : data.lockConfig,
+      settings: data.settings,
+    }));
+
+    const diskFolders = [];
+    for (const { folder, plainJson } of plan) {
+      if (!plainJson) {
+        diskFolders.push(folder);
+        continue;
+      }
       const cached = vaultCipherCache.get(folder.id);
       let vault;
       if (cached && cached.key === key && cached.plainJson === plainJson) {
@@ -584,31 +608,25 @@ const Store = (function () {
         vault = await CryptoBox.encryptText(key, plainJson, 'folder:' + folder.id);
         vaultCipherCache.set(folder.id, { key, plainJson, vault });
       }
-      diskFolders.push({
-        id: folder.id,
-        name: folder.name,
-        parentId: folder.parentId,
-        system: !!folder.system,
-        protected: true,
-        vault,
-      });
+      diskFolders.push({ ...folder, protected: true, vault });
     }
 
     const disk = {
-      version: data.version || 2,
+      version: frozenRest.version,
       folders: diskFolders,
-      smartFolders: data.smartFolders,
-      notes: diskNotes,
-      lockConfig: passwordChange ? passwordChange.config : data.lockConfig,
-      settings: data.settings,
+      smartFolders: frozenRest.smartFolders,
+      notes: frozenNotes,
+      lockConfig: frozenRest.lockConfig,
+      settings: frozenRest.settings,
     };
 
     const finalizeMedia = key && forceMediaSync
-      ? await FolderMedia.prepare(Array.from(groups.values()).flatMap(g => g.notes), diskNotes, key, secureBackup)
+      ? await FolderMedia.prepare(frozenPrivateNotes, frozenNotes, key, secureBackup)
       : null;
 
     const result = await adapter.save({ json: JSON.stringify(disk), secureBackup });
     savedPrivacyRevision = revision;
+    if (secureBackup) legacyCleanupPending = !!(result && result.backupWarning);
     // Only publish the candidate configuration after the primary store commits.
     // Failures in subsequent media work must not roll it back.
     if (passwordChange) {
@@ -705,8 +723,16 @@ const Store = (function () {
         continue;
       }
       if (backup) {
-        await adapter.save({ json: res.storeJson, preserveBackup: true });
-        UI.toast('已从上次备份恢复笔记库');
+        // 写回失败不影响打开：内容已在内存里，下次保存会再写。
+        try {
+          await adapter.save({ json: res.storeJson, preserveBackup: true });
+          UI.toast('已从上次备份恢复笔记库');
+        } catch (e) {
+          console.error('Restore write-back failed:', e);
+          UI.toast('已从上次备份恢复笔记库，但写回磁盘失败，稍后会自动重试。', { type: 'error', ms: 10000 });
+        }
+      } else if (res.unreadableNotes > 0) {
+        UI.toast('有 ' + res.unreadableNotes + ' 条笔记无法读取，文件已原样保留在数据目录的 library/notes 中。', { type: 'error', ms: 10000 });
       }
       return { res, parsed };
     }
@@ -751,7 +777,16 @@ const Store = (function () {
         data.folders = [{ id: 'notes', name: '备忘录', parentId: null, system: true }].concat(data.folders || []);
       }
       data.smartFolders = data.smartFolders || [];
+      // 旧库里可能有重复的笔记编号。拆分存储一个编号只能存一个文件，会一直保存失败。
+      // 给后出现的重复笔记换新编号，两条都保留，再保存一次。
+      const seenIds = new Set();
+      let renumbered = 0;
+      for (const n of data.notes) {
+        if (seenIds.has(n.id)) { n.id = uid(); renumbered++; }
+        seenIds.add(n.id);
+      }
       rebuildIndexes();
+      if (renumbered) saveDebounced();
     }
     purgeExpiredTrash();
     resetIdleLockTimer(true);
@@ -908,6 +943,8 @@ const Store = (function () {
       disk = await flushForUpdate();
       attempts++;
     } while (before !== JSON.stringify(data) && attempts < 5);
+    // 一直有修改进来时不能照常上锁：下面会按最后一次落盘结果裁剪内存，之后的修改会丢失。
+    if (before !== JSON.stringify(data)) throw new Error('仍有修改正在保存，请稍后再锁定。');
 
     const visible = new Map(disk.folders.map(f => [f.id, f]));
     data.folders = data.folders.filter(f => visible.has(f.id)).map(f => visible.get(f.id).vault ? visible.get(f.id) : f);

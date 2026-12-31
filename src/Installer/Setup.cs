@@ -425,8 +425,9 @@ namespace MemoInstaller
             StoragePaths.RequireDirectPath(backup);
             StoragePaths.RequireDirectPath(Path.Combine(dataDir, "window.json"));
             StoragePaths.RequireDirectPath(Path.Combine(dataDir, StoragePaths.DesktopDraftFile));
+            StoragePaths.RequireDirectPath(Path.Combine(dataDir, StoragePaths.LibraryDirName));
             List<string> owned;
-            if (!StoragePaths.IsLibrary(primary) && !StoragePaths.IsLibrary(backup) &&
+            if (!StoragePaths.IsSplitLibrary(dataDir) && !StoragePaths.IsLibrary(primary) && !StoragePaths.IsLibrary(backup) &&
                 !StoragePaths.TryListAppOwnedFiles(dataDir, out owned))
                 throw new IOException("数据目录已有其他文件，请新建空文件夹或选择原备忘录数据目录。");
         }

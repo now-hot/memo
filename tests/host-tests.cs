@@ -44,6 +44,7 @@ namespace MemoV2
                 Run("AppleNotesImporter Zip Slip defense and local asset boundary", TestAppleNotesImporter);
                 Run("StoreRepository durable save, secureBackup, and empty-store migration", TestStoreRepository);
                 Run("Rejected password saves leave the primary and recovery copies unchanged", TestSecureBackupRollback);
+                Run("Split library migration, crash points, corrupt files, data move and uninstall", TestSplitLibrary);
                 Run("Install and migration reject mixed, nested and redirected targets", delegate { TestDirectoryBoundaries(args[0]); });
                 Run("Uninstall preserves unrelated files and removes only identified library files", TestUninstall);
                 Run("Attachment writes wait across migration and failed configuration changes roll back", TestMigrationQueue);
@@ -51,6 +52,8 @@ namespace MemoV2
                 Run("DesktopNoteForm ownership keeps child controls and owned modal dialogs matched", TestDesktopNoteOwnership);
                 Run("Second launch selects a hidden main window by process and exact title", TestMainWindowTarget);
                 Run("Window position writes follow migration and preserve the final UI snapshot", TestWindowState);
+                Run("Device id is created once, reused, and regenerated when corrupt", TestDeviceId);
+                Run("Snapshot restore keeps note files newer than the snapshot", TestSnapshotRestoreKeepsNewerNotes);
                 Console.WriteLine("ALL HOST TESTS PASSED (" + passed + ")");
                 return 0;
             }
@@ -66,6 +69,25 @@ namespace MemoV2
             string d = Path.Combine(Path.GetTempPath(), "memo_host_test_" + Guid.NewGuid().ToString("N").Substring(0, 8));
             Directory.CreateDirectory(d);
             return d;
+        }
+
+        static void TestDeviceId()
+        {
+            string dir = NewTempDir();
+            try
+            {
+                string path = Path.Combine(dir, "sub", "device.json");
+                string first = StoreRepository.LoadOrCreateDeviceId(path);
+                Guid g;
+                Assert(first != null && Guid.TryParseExact(first, "N", out g), "device id must be generated");
+                Assert(StoreRepository.LoadOrCreateDeviceId(path) == first, "device id must be reused");
+                File.WriteAllText(path, "{broken");
+                string second = StoreRepository.LoadOrCreateDeviceId(path);
+                Assert(second != null && second != first, "corrupt device file must be regenerated");
+                Assert(StoreRepository.LoadOrCreateDeviceId(path) == second, "regenerated id must persist");
+                Assert(Directory.GetFiles(Path.Combine(dir, "sub")).Length == 1, "no temp files left behind");
+            }
+            finally { try { Directory.Delete(dir, true); } catch { } }
         }
 
         static void TestFolderMediaFiles()
@@ -188,13 +210,30 @@ namespace MemoV2
                 repo.MigrateDataDir(targetDir);
                 Assert(string.Equals(repo.DataDir, Program.NormalizeDir(targetDir), StringComparison.OrdinalIgnoreCase), "dataDir updated after empty migration");
 
-                repo.SaveStore("{\"v\":1}", false, false);
-                Assert(File.ReadAllText(repo.StorePath) == "{\"v\":1}", "store saved");
-                repo.SaveStore("{\"v\":2}", false, false);
-                Assert(File.ReadAllText(repo.StorePath) == "{\"v\":2}", "store updated");
-                Assert(File.ReadAllText(repo.BackupPath) == "{\"v\":1}", "previous rotated to backup");
-                repo.SaveStore("{\"v\":3,\"enc\":true}", true, false);
-                Assert(File.ReadAllText(repo.BackupPath) == "{\"v\":3,\"enc\":true}", "secureBackup must overwrite old plaintext backup");
+                string lib = repo.LibraryDir;
+                repo.SaveStore(Lib(Note("a", "one")), false, false);
+                Assert(File.Exists(Path.Combine(lib, "manifest.json")) && File.Exists(Path.Combine(lib, "notes", "a.json")), "new library is split");
+                Assert(!File.Exists(repo.StorePath), "store.json is no longer written");
+                Assert(LoadedHtml(repo, "a") == "one", "split library reads back");
+
+                // 只重写有变化的文件
+                repo.SaveStore(Lib(Note("a", "one"), Note("b", "two")), false, false);
+                DateTime aTime = File.GetLastWriteTimeUtc(Path.Combine(lib, "notes", "a.json"));
+                System.Threading.Thread.Sleep(30);
+                repo.SaveStore(Lib(Note("a", "one"), Note("b", "two!")), false, false);
+                Assert(File.GetLastWriteTimeUtc(Path.Combine(lib, "notes", "a.json")) == aTime, "unchanged note file not rewritten");
+                Assert(LoadedHtml(repo, "b") == "two!", "changed note rewritten");
+
+                // 删除后进入删除记录，文件被移除
+                repo.SaveStore(Lib(Note("b", "two!")), false, false);
+                Assert(!File.Exists(Path.Combine(lib, "notes", "a.json")), "deleted note file removed");
+                Assert(File.ReadAllText(Path.Combine(lib, "manifest.json")).Contains("\"a\":"), "deletion recorded in manifest");
+
+                // 隐私变更时快照立即改写
+                repo.SaveStore(Lib(Note("b", "secret-cipher")), true, false);
+                Assert(File.ReadAllText(repo.SnapshotPath).Contains("secret-cipher") && !File.ReadAllText(repo.SnapshotPath).Contains("two!"),
+                    "secureBackup must rewrite snapshot");
+                RejectPath(() => repo.SaveStore("{\"v\":1}", false, false), "invalid library must not be saved");
             }
             finally
             {
@@ -205,29 +244,154 @@ namespace MemoV2
 
         const string SampleLibrary = "{\"version\":2,\"settings\":{},\"notes\":[],\"folders\":[{\"id\":\"notes\",\"system\":true}]}";
 
+        static string Note(string id, string html)
+        {
+            return "{\"id\":\"" + id + "\",\"folderId\":\"notes\",\"html\":\"" + html + "\",\"modified\":1}";
+        }
+
+        static string Lib(params string[] notes)
+        {
+            return "{\"version\":2,\"settings\":{},\"notes\":[" + string.Join(",", notes) +
+                "],\"folders\":[{\"id\":\"notes\",\"system\":true}],\"smartFolders\":[],\"lockConfig\":null}";
+        }
+
+        static Dictionary<string, object> LoadParsed(StoreRepository repo, bool backup = false)
+        {
+            string json = (string)repo.LoadStore(backup)["storeJson"];
+            return json == null ? null : new System.Web.Script.Serialization.JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Deserialize<Dictionary<string, object>>(json);
+        }
+
+        static string LoadedHtml(StoreRepository repo, string id)
+        {
+            foreach (object raw in (System.Collections.IList)LoadParsed(repo)["notes"])
+            {
+                var n = (Dictionary<string, object>)raw;
+                if ((string)n["id"] == id) return (string)n["html"];
+            }
+            return null;
+        }
+
+        static void TestSnapshotRestoreKeepsNewerNotes()
+        {
+            string root = NewTempDir();
+            try
+            {
+                string app = Directory.CreateDirectory(Path.Combine(root, "app")).FullName;
+                var repo = new StoreRepository(root, app);
+                repo.SaveStore(Lib(Note("a", "old"), Note("b", "keep")), false, false);
+                // 60 秒内的第二次保存不改写快照，快照落后于笔记文件
+                repo.SaveStore(Lib("{\"id\":\"a\",\"folderId\":\"notes\",\"html\":\"new\",\"modified\":5}", Note("b", "keep"),
+                    "{\"id\":\"c\",\"folderId\":\"notes\",\"html\":\"added\",\"modified\":5}"), false, false);
+                Assert(!File.ReadAllText(repo.SnapshotPath).Contains("\"new\""), "precondition: snapshot is stale");
+                File.WriteAllText(Path.Combine(repo.LibraryDir, "manifest.json"), "{broken");
+
+                var restored = new StoreRepository(root, app);
+                bool failed = false;
+                try { restored.LoadStore(false); } catch (IOException) { failed = true; }
+                Assert(failed, "corrupt manifest must fail the primary read");
+                var notes = new Dictionary<string, string>();
+                foreach (object raw in (System.Collections.IList)LoadParsed(restored, true)["notes"])
+                {
+                    var n = (Dictionary<string, object>)raw;
+                    notes[(string)n["id"]] = (string)n["html"];
+                }
+                Assert(notes.ContainsKey("a") && notes["a"] == "new", "newer note file wins over stale snapshot");
+                Assert(notes.ContainsKey("b") && notes["b"] == "keep", "unchanged note kept");
+                Assert(notes.ContainsKey("c") && notes["c"] == "added", "note missing from snapshot is not lost");
+            }
+            finally { try { Directory.Delete(root, true); } catch { } }
+        }
+
         static void TestSecureBackupRollback()
         {
             string root = NewTempDir();
             try
             {
                 var repo = new StoreRepository(root, Directory.CreateDirectory(Path.Combine(root, "app")).FullName);
-                const string candidate = "{\"password\":\"candidate\"}";
-                repo.SaveStore("{\"v\":1}", false, false);
-                using (File.Open(repo.StorePath, FileMode.Open, FileAccess.Read, FileShare.Read))
-                    RejectPath(() => repo.SaveStore(candidate, true, false), "first failed save must not publish the backup");
-                Assert(!File.Exists(repo.BackupPath), "no new recovery copy should survive a failed save");
-                repo.SaveStore("{\"v\":2}", false, false);
-                foreach (string path in new[] { repo.StorePath, repo.BackupPath })
-                {
-                    using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
-                        RejectPath(() => repo.SaveStore(candidate, true, false), "locked file must prevent password change");
-                    Assert(File.ReadAllText(repo.StorePath) == "{\"v\":2}", "primary must not change");
-                    Assert(File.ReadAllText(repo.BackupPath) == "{\"v\":1}", "previous recovery copy must be preserved");
-                    Assert(Directory.GetFiles(repo.DataDir, "*.tmp").Length == 0, "no candidate files should remain");
-                }
-                repo.SaveStore(candidate, true, false);
-                Assert(File.ReadAllText(repo.StorePath) == candidate && File.ReadAllText(repo.BackupPath) == candidate,
-                    "retry should commit both files");
+                repo.SaveStore(Lib(Note("a", "plain")), false, false);
+                string manifest = Path.Combine(repo.LibraryDir, "manifest.json");
+                string before = File.ReadAllText(manifest);
+                using (File.Open(Path.Combine(repo.LibraryDir, "notes", "a.json"), FileMode.Open, FileAccess.Read, FileShare.Read))
+                    RejectPath(() => repo.SaveStore(Lib(Note("a", "cipher")), true, false), "locked note file must fail the save");
+                Assert(File.ReadAllText(manifest) == before, "manifest must not change after a failed save");
+                Assert(LoadedHtml(repo, "a") == "plain", "previous content still readable");
+                repo.SaveStore(Lib(Note("a", "cipher")), true, false);
+                Assert(LoadedHtml(repo, "a") == "cipher" && !File.ReadAllText(repo.SnapshotPath).Contains("plain"), "retry commits note and snapshot");
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        static void TestSplitLibrary()
+        {
+            string root = NewTempDir();
+            try
+            {
+                string app = Directory.CreateDirectory(Path.Combine(root, "app")).FullName;
+                var repo = new StoreRepository(root, app);
+                string legacy = Lib(Note("a", "one"), Note("b", "two"), Note("Upper-ID", "three"));
+                File.WriteAllText(repo.StorePath, legacy);
+                File.WriteAllText(repo.BackupPath, legacy);
+
+                // 首次迁移：内容一致，store.json 原样保留
+                var loaded = LoadParsed(repo);
+                Assert(((System.Collections.IList)loaded["notes"]).Count == 3, "migration keeps every note");
+                Assert(File.ReadAllText(repo.StorePath) == legacy, "store.json untouched by migration");
+                Assert(Directory.GetDirectories(repo.DataDir, "library.tmp-*").Length == 0, "migration temp dir renamed");
+                Assert(LoadedHtml(repo, "Upper-ID") == "three", "mixed-case id stored under hashed name");
+                Assert(StoragePaths.IsSplitLibrary(repo.DataDir), "installer recognizes split library");
+
+                // 中断留下的临时目录下次启动清理
+                string stale = Directory.CreateDirectory(Path.Combine(repo.DataDir, "library.tmp-" + Guid.NewGuid().ToString("N"), "notes")).Parent.FullName;
+                File.WriteAllText(Path.Combine(stale, "notes", "x.json"), Note("x", "partial"));
+                new StoreRepository(root, app).LoadStore(false);
+                Assert(!Directory.Exists(stale), "stale migration dir removed");
+
+                // 崩溃点：笔记已写、manifest 未更新 -> 新笔记仍出现
+                File.WriteAllText(Path.Combine(repo.LibraryDir, "notes", "c.json"), Note("c", "orphan"));
+                Assert(LoadedHtml(new StoreRepository(root, app), "c") == "orphan", "note written before manifest is not lost");
+
+                // 崩溃点：manifest 已记删除、文件未删 -> 不再出现，下次保存补删
+                var fresh = new StoreRepository(root, app);
+                fresh.LoadStore(false);
+                fresh.SaveStore(Lib(Note("a", "one"), Note("b", "two"), Note("Upper-ID", "three")), false, false);
+                File.WriteAllText(Path.Combine(fresh.LibraryDir, "notes", "c.json"), Note("c", "orphan"));
+                var again = new StoreRepository(root, app);
+                Assert(LoadedHtml(again, "c") == null, "deleted note stays deleted when its file survives");
+                again.SaveStore(Lib(Note("a", "one"), Note("b", "two"), Note("Upper-ID", "three")), false, false);
+                Assert(!File.Exists(Path.Combine(again.LibraryDir, "notes", "c.json")), "leftover deleted file removed on next save");
+
+                // 单条笔记损坏只影响它自己
+                string bPath = Path.Combine(again.LibraryDir, "notes", "b.json");
+                File.WriteAllText(bPath, "{broken");
+                var damaged = new StoreRepository(root, app);
+                var res = damaged.LoadStore(false);
+                Assert(Convert.ToInt32(res["unreadableNotes"]) == 1 && LoadedHtml(damaged, "a") == "one", "one corrupt note is skipped");
+                damaged.SaveStore(Lib(Note("a", "one"), Note("Upper-ID", "three")), false, false);
+                Assert(File.ReadAllText(bPath) == "{broken", "unreadable file is never deleted or overwritten");
+
+                // manifest 损坏 -> 主库读取报错，备份读快照
+                File.WriteAllText(Path.Combine(damaged.LibraryDir, "manifest.json"), "{oops");
+                bool failed = false;
+                try { new StoreRepository(root, app).LoadStore(false); } catch (IOException) { failed = true; }
+                Assert(failed, "corrupt manifest must surface as a read error");
+                Assert(LoadParsed(new StoreRepository(root, app), true) != null, "snapshot serves as recovery copy");
+
+                // 隐私变更删除迁移前的明文 store.json
+                var secure = new StoreRepository(root, app);
+                secure.SaveStore(Lib(Note("a", "one")), true, false);
+                Assert(!File.Exists(secure.StorePath) && !File.Exists(secure.BackupPath), "secureBackup retires legacy plaintext");
+
+                // 数据目录迁移带上 library
+                string target = Path.Combine(root, "moved");
+                secure.MigrateDataDir(target);
+                Assert(LoadedHtml(new StoreRepository(root, app), "a") == "one", "library copied with data dir migration");
+
+                // 卸载删除拆分存储，保留陌生文件
+                string personal = Path.Combine(target, StoragePaths.LibraryDirName, "notes", "mine.txt");
+                File.WriteAllText(personal, "keep");
+                MemoUninstaller.Program.DeleteLibrary(root, target);
+                Assert(File.Exists(personal) && !File.Exists(Path.Combine(target, StoragePaths.LibraryDirName, "manifest.json")),
+                    "uninstall removes split library but keeps unknown files");
             }
             finally { Directory.Delete(root, true); }
         }

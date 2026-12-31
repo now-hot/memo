@@ -26,6 +26,14 @@ namespace MemoV2
         [DllImport("user32.dll")]
         static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern bool ShutdownBlockReasonCreate(IntPtr hWnd, string reason);
+
+        [DllImport("user32.dll")]
+        static extern bool ShutdownBlockReasonDestroy(IntPtr hWnd);
+
+        const int WM_QUERYENDSESSION = 0x0011;
+        const int WM_ENDSESSION = 0x0016;
         const string MainPageUrl = "https://app.memo/index.html";
         const int HOTKEY_ID = 9001;
         const int WM_HOTKEY = 0x0312;
@@ -61,6 +69,8 @@ namespace MemoV2
         bool awaitingCloseSave;
         bool awaitingDesktopFlush;
         bool forcedExit;
+        // Windows 正在关机或注销（收到 WM_QUERYENDSESSION）。Environment.HasShutdownStarted 只表示 CLR 卸载，关机时是 false。
+        bool sessionEnding;
         int closeSaveRequest;
         bool closeSaveComplete;
         ReleaseUpdate pendingUpdate;
@@ -175,6 +185,14 @@ namespace MemoV2
 
         protected override void WndProc(ref Message m)
         {
+            // 要在 base.WndProc 之前记下：WinForms 会在处理 WM_QUERYENDSESSION 时触发 FormClosing。
+            if (m.Msg == WM_QUERYENDSESSION) sessionEnding = true;
+            else if (m.Msg == WM_ENDSESSION && m.WParam == IntPtr.Zero)
+            {
+                // 关机被取消，恢复普通退出流程。
+                sessionEnding = false;
+                ReleaseShutdownBlock();
+            }
             if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == HOTKEY_ID)
             {
                 ShowQuickNotePopup();
@@ -217,8 +235,14 @@ namespace MemoV2
             this.Close();
         }
 
+        void ReleaseShutdownBlock()
+        {
+            try { if (IsHandleCreated) ShutdownBlockReasonDestroy(this.Handle); } catch { }
+        }
+
         void CancelCloseSave(bool restoreMain = true)
         {
+            ReleaseShutdownBlock();
             closeSaveTimeout.Stop();
             awaitingCloseSave = awaitingDesktopFlush = closeSaveComplete = false;
             allowRealExit = draftExitConfirmed = forcedExit = false;
@@ -251,7 +275,7 @@ namespace MemoV2
             closeSaveTimeout.Stop();
             if (!awaitingCloseSave) return;
             awaitingCloseSave = false;
-            if (Environment.HasShutdownStarted)
+            if (sessionEnding)
             {
                 closeSaveComplete = true;
                 ExitApplication();
@@ -376,7 +400,7 @@ namespace MemoV2
                     bool stickyOk = msg.ContainsKey("ok") && Convert.ToBoolean(msg["ok"]);
                     // 关机或安装器请求退出时不能被便利贴挡住：跳过便利贴，继续保存主窗口内容。
                     if (stickyOk) SendHostEvent("beforeClose", msg);
-                    else if (Environment.HasShutdownStarted || forcedExit) SendHostEvent("beforeClose", new { request = closeSaveRequest });
+                    else if (sessionEnding || forcedExit) SendHostEvent("beforeClose", new { request = closeSaveRequest });
                     else CancelCloseSave(false);
                     return;
                 }
@@ -802,6 +826,8 @@ namespace MemoV2
                         closeSaveComplete = p.ContainsKey("ok") && Convert.ToBoolean(p["ok"]) &&
                             p.ContainsKey("sequence") && Convert.ToInt32(p["sequence"]) == quickNoteSequence;
                         if (closeSaveComplete) BeginInvoke(new Action(ExitApplication));
+                        // 关机时保存失败也不能挡住关机：返回界面没有意义，进程马上会被结束。
+                        else if (sessionEnding) { closeSaveComplete = true; BeginInvoke(new Action(ExitApplication)); }
                         else CancelCloseSave();
                     }
                     return null;
@@ -960,6 +986,20 @@ namespace MemoV2
             return null;
         }
 
+        static readonly HashSet<string> ExecutableExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".exe", ".com", ".bat", ".cmd", ".msi", ".msp", ".mst", ".scr", ".pif", ".cpl", ".dll", ".sys",
+            ".vbs", ".vbe", ".vb", ".js", ".jse", ".wsf", ".wsh", ".ws", ".wsc", ".hta", ".ps1", ".psm1", ".psd1",
+            ".lnk", ".url", ".reg", ".jar", ".msc", ".scf", ".inf", ".chm", ".gadget", ".application", ".appx",
+            ".msix", ".appxbundle", ".msixbundle", ".appinstaller", ".settingcontentms", ".libraryms", ".searchms", ".searchconnectorms"
+            // SafeExt 会去掉扩展名里的 "-"，所以 .settingcontent-ms 等存盘后是 .settingcontentms。
+        };
+
+        internal static bool IsExecutableExtension(string ext)
+        {
+            return !string.IsNullOrEmpty(ext) && ExecutableExtensions.Contains(ext);
+        }
+
         async Task<object> CmdOpenMediaFileAsync(Dictionary<string, object> p, bool revealInExplorer)
         {
             string fn = p.ContainsKey("fileName") ? Path.GetFileName(Convert.ToString(p["fileName"])) : "";
@@ -994,7 +1034,13 @@ namespace MemoV2
                 throw new FileNotFoundException("本地附件文件不存在或已被移除。");
 
             if (revealInExplorer) Process.Start("explorer.exe", "/select,\"" + full + "\"");
-            else Process.Start(new ProcessStartInfo(full) { UseShellExecute = true });
+            else
+            {
+                // 附件复制进 media 时没有下载来源标记，SmartScreen 不会拦截。程序和脚本类附件不直接运行。
+                if (IsExecutableExtension(Path.GetExtension(full)))
+                    throw new InvalidOperationException("这个附件可能是程序或脚本，为安全起见不直接打开。可以用“在文件夹中显示”找到它，确认来源可信后再手动打开。");
+                Process.Start(new ProcessStartInfo(full) { UseShellExecute = true });
+            }
             return new Dictionary<string, object>();
         }
 
@@ -1337,6 +1383,8 @@ namespace MemoV2
                 e.Cancel = true;
                 if (!awaitingCloseSave)
                 {
+                    // 关机时先拦下，保存完再退出。告诉 Windows 原因，关机界面会显示它，而不是"未响应"。
+                    if (sessionEnding) { try { ShutdownBlockReasonCreate(this.Handle, "正在保存笔记…"); } catch { } }
                     awaitingCloseSave = true;
                     closeSaveTimeout.Start();
                     ++closeSaveRequest;
@@ -1347,6 +1395,7 @@ namespace MemoV2
                 return;
             }
             storeRepo.SaveWindowBounds(this, desktopLayout, true);
+            storeRepo.FlushSnapshot();
             closeSaveTimeout.Stop();
             if (this.hotkeyRegistered)
             {

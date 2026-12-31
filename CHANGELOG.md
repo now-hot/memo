@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.2] - 2026-12-31
+
+### Storage
+- Notes are stored as one file per note under `library/`, with a manifest, encrypted folder files and a recovery snapshot. Only changed files are rewritten. The first launch converts `store.json` in a temporary folder, verifies it, then renames it. `store.json` is kept unchanged until the next privacy change.
+- A temporarily locked index is retried before falling back to the snapshot. Restoring from the snapshot keeps note files that are newer than it. A failed write-back no longer blocks startup.
+- Duplicate note ids in older libraries are renumbered on load so both notes are kept and saves succeed.
+- A local device id is created under `%LOCALAPPDATA%\KeleMemoApp` for future sync. It is not stored in the data folder.
+
+### Data safety
+- Windows shutdown is detected from `WM_QUERYENDSESSION`. The shutdown screen shows "正在保存笔记…" while saving, and a failed or slow save no longer blocks shutdown with a dialog.
+- After a privacy change, removal of old plaintext copies is retried on every save until it succeeds.
+- A single undecryptable locked note no longer makes every save fail.
+- Each save captures its content before encryption starts, so edits made during a save cannot write a note into the wrong part of the library.
+- Locking is refused while edits keep arriving, instead of discarding the latest edits.
+- Program and script attachments (.exe, .bat, .ps1, .js, .lnk and similar) are not opened directly. Use "在文件夹中显示" instead.
+
 ## [0.1.1] - 2026-12-30
 
 ### Data safety

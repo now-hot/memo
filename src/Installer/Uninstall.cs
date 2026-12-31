@@ -165,10 +165,24 @@ namespace MemoUninstaller
             StoragePaths.ValidateDataLocation(installDir, dataDir);
             if (!Directory.Exists(dataDir)) return;
             var files = new List<string>();
+            string library = Path.Combine(dataDir, StoragePaths.LibraryDirName);
+            // 拆分存储的 manifest 排在最前，倒序删除时最后删，中途失败下次仍能识别。
+            bool split = StoragePaths.IsSplitLibrary(dataDir);
+            if (split) StoragePaths.ListLibraryFiles(library, files, true);
             foreach (string name in new[] { "store.json", "store.backup.json" })
             {
                 string path = Path.Combine(dataDir, name);
                 if (StoragePaths.IsLibrary(path)) files.Add(path);
+            }
+            var tempLibraries = new List<string>();
+            if (files.Count > 0)
+            {
+                foreach (string dir in Directory.GetDirectories(dataDir))
+                {
+                    if (!StoragePaths.IsLibraryTempDirName(Path.GetFileName(dir))) continue;
+                    StoragePaths.ListLibraryFiles(dir, files, true);
+                    tempLibraries.Add(dir);
+                }
             }
             string media = Path.Combine(dataDir, "media");
             if (files.Count == 0)
@@ -202,6 +216,13 @@ namespace MemoUninstaller
             foreach (string path in files) StoragePaths.RequireDirectPath(path);
             // Keep the identifying store until its attachments have been removed.
             for (int i = files.Count - 1; i >= 0; i--) File.Delete(files[i]);
+            tempLibraries.Add(library);
+            foreach (string dir in tempLibraries)
+            {
+                RemoveEmptyDirectory(Path.Combine(dir, "notes"));
+                RemoveEmptyDirectory(Path.Combine(dir, "vaults"));
+                RemoveEmptyDirectory(dir);
+            }
             RemoveEmptyDirectory(media);
             RemoveEmptyDirectory(dataDir);
         }

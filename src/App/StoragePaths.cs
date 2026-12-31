@@ -108,19 +108,104 @@ namespace MemoV2
             {
                 var json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
                 var content = json.Deserialize<Dictionary<string, object>>(File.ReadAllText(file, new UTF8Encoding(false, true)));
-                if (content == null || !content.ContainsKey("notes") || !(content["notes"] is System.Collections.IList) ||
-                    !content.ContainsKey("folders") || !(content["folders"] is System.Collections.IList) ||
-                    !content.ContainsKey("version") || !content.ContainsKey("settings")) return false;
-                foreach (object raw in (System.Collections.IList)content["folders"])
-                {
-                    var folder = raw as Dictionary<string, object>;
-                    if (folder != null && folder.ContainsKey("id") && object.Equals(folder["id"], "notes") &&
-                        folder.ContainsKey("system") && object.Equals(folder["system"], true)) return true;
-                }
-                return false;
+                return content != null && content.ContainsKey("notes") && content["notes"] is System.Collections.IList &&
+                    HasLibraryShape(content);
             }
             catch (ArgumentException) { return false; }
             catch (InvalidOperationException) { return false; }
+        }
+
+        static bool HasLibraryShape(Dictionary<string, object> content)
+        {
+            if (!content.ContainsKey("folders") || !(content["folders"] is System.Collections.IList) ||
+                !content.ContainsKey("version") || !content.ContainsKey("settings")) return false;
+            foreach (object raw in (System.Collections.IList)content["folders"])
+            {
+                var folder = raw as Dictionary<string, object>;
+                if (folder != null && folder.ContainsKey("id") && object.Equals(folder["id"], "notes") &&
+                    folder.ContainsKey("system") && object.Equals(folder["system"], true)) return true;
+            }
+            return false;
+        }
+
+        // 拆分存储：library/manifest.json + notes/<id>.json + vaults/<文件夹id>.<哈希>.json + deleted.json + snapshot.json
+        internal const string LibraryDirName = "library";
+        internal const int LibraryFormat = 1;
+        const string EntryPattern = @"(?:=[a-f0-9]{40}|[a-z0-9_-]{1,64})";
+
+        // 编号可能含大小写或特殊字符，不能直接当文件名（Windows 文件名不区分大小写），这类编号改用哈希。
+        internal static string LibraryEntryName(string id)
+        {
+            if (Regex.IsMatch(id, @"\A[a-z0-9_-]{1,64}\z")) return id;
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+                return "=" + BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(id))).Replace("-", "").ToLowerInvariant().Substring(0, 40);
+        }
+
+        internal static bool IsNoteFileName(string name)
+        {
+            return Regex.IsMatch(name, @"\A" + EntryPattern + @"\.json\z");
+        }
+
+        internal static bool IsVaultFileName(string name)
+        {
+            return Regex.IsMatch(name, @"\A" + EntryPattern + @"\.[a-f0-9]{16}\.json\z");
+        }
+
+        internal static bool IsLibraryTempName(string name)
+        {
+            return Regex.IsMatch(name, @"\A[^\\/]+\.json\.[a-f0-9]{32}\.tmp\z");
+        }
+
+        internal static bool IsSplitLibrary(string dataDir)
+        {
+            string manifest = Path.Combine(dataDir, LibraryDirName, "manifest.json");
+            if (!File.Exists(manifest)) return false;
+            RequireDirectPath(manifest);
+            try
+            {
+                var json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+                var content = json.Deserialize<Dictionary<string, object>>(File.ReadAllText(manifest, new UTF8Encoding(false, true)));
+                if (content == null || !content.ContainsKey("memoLibrary") || !object.Equals(content["memoLibrary"], LibraryFormat) ||
+                    !content.ContainsKey("noteIds") || !(content["noteIds"] is System.Collections.IList) ||
+                    !content.ContainsKey("store")) return false;
+                var store = content["store"] as Dictionary<string, object>;
+                return store != null && HasLibraryShape(store);
+            }
+            catch (ArgumentException) { return false; }
+            catch (InvalidOperationException) { return false; }
+        }
+
+        // 首次迁移时先写进这个临时目录，核对无误后再整体改名为 library。
+        internal static bool IsLibraryTempDirName(string name)
+        {
+            return Regex.IsMatch(name, @"\Alibrary\.tmp-[a-f0-9]{32}\z");
+        }
+
+        // 列出拆分存储里应用自己写的文件，manifest 排第一。卸载按倒序删除，manifest 最后删，中途失败仍能识别。
+        internal static void ListLibraryFiles(string library, List<string> files, bool includeTemps)
+        {
+            if (!Directory.Exists(library)) return;
+            foreach (string name in new[] { "manifest.json", "snapshot.json", "deleted.json" })
+            {
+                string path = Path.Combine(library, name);
+                if (File.Exists(path)) files.Add(path);
+            }
+            if (includeTemps)
+            {
+                foreach (string path in Directory.GetFiles(library))
+                    if (IsLibraryTempName(Path.GetFileName(path))) files.Add(path);
+            }
+            foreach (string sub in new[] { "notes", "vaults" })
+            {
+                string dir = Path.Combine(library, sub);
+                if (!Directory.Exists(dir)) continue;
+                foreach (string path in Directory.GetFiles(dir))
+                {
+                    string name = Path.GetFileName(path);
+                    if (sub == "notes" ? IsNoteFileName(name) : IsVaultFileName(name)) files.Add(path);
+                    else if (includeTemps && IsLibraryTempName(name)) files.Add(path);
+                }
+            }
         }
 
         // 没有笔记库时，判断目录里是否只有应用自己写的文件：带便利贴布局字段的 window.json、
